@@ -6,11 +6,11 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -59,6 +59,9 @@ const BRIDGE_REINJECT_BACKOFF_CAP_SECS: u64 = 300;
 /// 若一见健康就清零，退避会永远停在第一档、根本挡不住周期性重注入（issue #2330）。
 /// 必须持续健康满这么久才清零。
 const BRIDGE_REINJECT_BACKOFF_RESET_AFTER_SECS: u64 = 60;
+const WEB_SEARCH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const WEB_SEARCH_FOLLOWUP_BODY_LIMIT: usize = 32 * 1024 * 1024;
+const WEB_SEARCH_KEEPALIVE: &[u8] = b": codex-plus-web-search-keepalive\n\n";
 
 /// 看门狗内跟踪重注入退避状态；持续健康一段时间或应用实例更换时重置。
 #[derive(Debug, Default)]
@@ -3297,6 +3300,45 @@ async fn handle_protocol_proxy_connection_inner(
         stream.shutdown().await?;
         return Ok(());
     }
+    if let Some(web_search_context) = upstream.web_search_context.take() {
+        let (failure, usage, failure_detail, first_output_at_ms) =
+            forward_web_search_protocol_proxy_stream(
+                stream,
+                &mut upstream,
+                web_search_context,
+                session_headers,
+            )
+            .await?;
+        if let Some(first_output_at_ms) = first_output_at_ms {
+            request_log.mark_first_token_at(first_output_at_ms);
+        }
+        request_log.record_stream(failure.as_deref(), usage, failure_detail);
+        if let Some(reason) = failure {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "helper.protocol_proxy_stream_failed",
+                serde_json::json!({
+                    "method": method,
+                    "path": path,
+                    "status": "200 OK",
+                    "stream_outcome": "failed",
+                    "wireApi": crate::protocol_proxy::UpstreamWireApi::ChatCompletions,
+                    "webSearch": true,
+                    "error": reason,
+                    "remote_addr": remote_addr_text
+                }),
+            );
+        } else {
+            log_helper_response(
+                "helper.protocol_proxy_stream_ok",
+                method,
+                path,
+                "200 OK",
+                remote_addr_text,
+            );
+        }
+        stream.shutdown().await?;
+        return Ok(());
+    }
     if upstream.is_stream {
         write_http_stream_headers_with_usage(stream, "200 OK", "text/event-stream; charset=utf-8", usage_headers).await?;
         if let Some(body) = upstream.buffered_body.take() {
@@ -5824,6 +5866,488 @@ async fn forward_buffered_protocol_proxy_stream<S: SseSink>(
     Ok((None, usage, detail, first_output_at_ms))
 }
 
+async fn wait_with_web_search_keepalive<T>(
+    stream: &mut tokio::net::TcpStream,
+    future: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    wait_with_keepalive(stream, future, WEB_SEARCH_KEEPALIVE_INTERVAL).await
+}
+
+async fn wait_with_keepalive<T>(
+    stream: &mut tokio::net::TcpStream,
+    future: impl Future<Output = T>,
+    interval: Duration,
+) -> anyhow::Result<T> {
+    let mut future = Box::pin(future);
+    let sleep = tokio::time::sleep(interval);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            _ = &mut sleep => {
+                stream.write_all(WEB_SEARCH_KEEPALIVE).await?;
+                sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + interval);
+            }
+        }
+    }
+}
+
+async fn forward_web_search_chat_stream<S, T, E>(
+    stream: &mut tokio::net::TcpStream,
+    converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    mut first_output_at_ms: Option<&mut Option<u64>>,
+    live_request_id: Option<&str>,
+    mut chunks: S,
+) -> anyhow::Result<Option<String>>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+    T: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let sleep = tokio::time::sleep(WEB_SEARCH_KEEPALIVE_INTERVAL);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            chunk = chunks.next() => {
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        if let Some(first_output_at_ms) = first_output_at_ms.as_deref_mut() {
+                            observe_protocol_proxy_output(
+                                bytes.as_ref(),
+                                first_output_at_ms,
+                                live_request_id,
+                            );
+                        }
+                        let output = converter.push_bytes(bytes.as_ref());
+                        stream.write_all(&output).await?;
+                        if converter.has_failed() {
+                            return Ok(Some("上游返回错误事件".to_string()));
+                        }
+                    }
+                    Some(Err(error)) => {
+                        let failed = converter.fail(
+                            format!("上游响应流读取失败: {error}"),
+                            Some("stream_error".to_string()),
+                        );
+                        stream.write_all(&failed).await?;
+                        return Ok(Some(error.to_string()));
+                    }
+                    None => return Ok(None),
+                }
+            }
+            _ = &mut sleep => {
+                stream.write_all(WEB_SEARCH_KEEPALIVE).await?;
+                sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + WEB_SEARCH_KEEPALIVE_INTERVAL);
+            }
+        }
+    }
+}
+
+async fn forward_web_search_protocol_proxy_stream(
+    stream: &mut tokio::net::TcpStream,
+    upstream: &mut crate::protocol_proxy::UpstreamProxyResponse,
+    context: crate::protocol_proxy::WebSearchExecutionContext,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+) -> anyhow::Result<(
+    Option<String>,
+    Option<crate::request_log::RequestUsage>,
+    Option<String>,
+    Option<u64>,
+)> {
+    let mut first_output_at_ms = None;
+    if let Some(trace) = upstream.request_trace.as_ref() {
+        first_output_at_ms = trace.first_output_at_ms;
+    }
+    write_http_stream_headers(stream, "200 OK", "text/event-stream; charset=utf-8").await?;
+    let mut converter =
+        crate::protocol_proxy::ChatSseToResponsesConverter::with_web_search_orchestration(
+            &context.original_request,
+        );
+    let first_response = upstream.take_response()?;
+    let first_failure = match forward_web_search_chat_stream(
+        stream,
+        &mut converter,
+        Some(&mut first_output_at_ms),
+        session_headers.thread_id,
+        first_response.bytes_stream(),
+    )
+    .await
+    {
+        Ok(failure) => failure,
+        Err(error) => {
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+    };
+    if let Some(reason) = first_failure {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({ "stage": "first_response" }),
+        );
+        return Ok((
+            Some(reason.clone()),
+            converter.request_usage(),
+            Some(reason),
+            first_output_at_ms,
+        ));
+    }
+    if !converter.saw_done() {
+        let failed = converter.fail(
+            "上游在完成事件前结束了响应流".to_string(),
+            Some("stream_incomplete".to_string()),
+        );
+        stream.write_all(&failed).await?;
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({
+                "stage": "first_response",
+                "reasonKind": "stream_incomplete"
+            }),
+        );
+        return Ok((
+            Some("上游缺少完成事件".to_string()),
+            converter.request_usage(),
+            None,
+            first_output_at_ms,
+        ));
+    }
+
+    let pause_output = converter.pause_for_web_search();
+    stream.write_all(&pause_output).await?;
+    let first_parsed = converter.parsed_chat_response();
+    let first_response_id = first_parsed.id.clone();
+    if first_parsed.finish_reason.is_none() {
+        let failed = converter.fail(
+            "上游响应缺少 finish_reason".to_string(),
+            Some("stream_incomplete".to_string()),
+        );
+        stream.write_all(&failed).await?;
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({
+                "stage": "first_response",
+                "reasonKind": "missing_finish_reason"
+            }),
+        );
+        return Ok((
+            Some("第一轮响应缺少 finish_reason".to_string()),
+            converter.request_usage(),
+            None,
+            first_output_at_ms,
+        ));
+    }
+    let search_calls = match first_parsed.web_search_calls() {
+        Ok(calls) => calls,
+        Err(error) => {
+            let failed = converter.fail(
+                error.to_string(),
+                Some("web_search_call_invalid".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({
+                    "stage": "parse_first_response",
+                    "argumentsValid": false
+                }),
+            );
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+    };
+
+    if search_calls.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.no_call_passthrough",
+            serde_json::json!({ "callCount": 0 }),
+        );
+        let completed = converter.finish();
+        stream.write_all(&completed).await?;
+        let usage = converter.request_usage();
+        record_chat_converter_usage(session_headers.thread_id, &converter);
+        return Ok((None, usage, None, first_output_at_ms));
+    }
+
+    let query_lengths = search_calls
+        .iter()
+        .map(|call| call.query.chars().count())
+        .collect::<Vec<_>>();
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.call_detected",
+        serde_json::json!({
+            "callCount": search_calls.len(),
+            "argumentsValid": true,
+            "queryLengths": query_lengths
+        }),
+    );
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.call_count",
+        serde_json::json!({ "callCount": search_calls.len() }),
+    );
+
+    let search_outputs = match wait_with_web_search_keepalive(
+        stream,
+        crate::web_search::execute_web_search_calls_at(
+            &context.settings.web_search,
+            &search_calls,
+            context.search_endpoint.as_deref(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(outputs)) => outputs,
+        Ok(Err(error)) => {
+            let failed = converter.fail_web_search_calls(
+                error.to_string(),
+                Some("web_search_provider_failed".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({ "stage": "provider" }),
+            );
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+        Err(error) => {
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+    };
+    let completed_calls = converter.complete_web_search_calls();
+    stream.write_all(&completed_calls).await?;
+
+    let followup_request = match crate::web_search::build_web_search_followup_request(
+        &context.chat_request,
+        &first_parsed,
+        &search_outputs,
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            let failed = converter.fail(
+                error.to_string(),
+                Some("web_search_followup_invalid".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({ "stage": "build_followup" }),
+            );
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.followup_request",
+        serde_json::json!({
+            "messageCount": followup_request
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0),
+            "toolCount": followup_request
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0),
+            "stream": true
+        }),
+    );
+
+    let mut followup = match wait_with_web_search_keepalive(
+        stream,
+        crate::protocol_proxy::send_web_search_followup_request(
+            &context,
+            &followup_request,
+            session_headers,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            let failed = converter.fail(
+                format!("Web 搜索后的模型请求失败: {error}"),
+                Some("web_search_followup_failed".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({ "stage": "followup" }),
+            );
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+        Err(error) => {
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+    };
+    if !followup.is_success() {
+        let status_code = followup.status_code;
+        let mut response = followup.take_response()?;
+        let _ = crate::protocol_proxy::read_limited_upstream_body(
+            &mut response,
+            WEB_SEARCH_FOLLOWUP_BODY_LIMIT,
+        )
+        .await?;
+        let failed = converter.fail(
+            format!("Web 搜索后的模型请求返回 HTTP {status_code}"),
+            Some("web_search_followup_failed".to_string()),
+        );
+        stream.write_all(&failed).await?;
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({
+                "stage": "followup",
+                "statusCode": status_code
+            }),
+        );
+        return Ok((
+            Some(format!("HTTP {status_code}")),
+            converter.request_usage(),
+            None,
+            first_output_at_ms,
+        ));
+    }
+
+    converter.resume_after_web_search(&first_response_id);
+    if followup.is_stream {
+        let response = followup.take_response()?;
+        if let Some(reason) =
+            forward_web_search_chat_stream(
+                stream,
+                &mut converter,
+                None,
+                response.bytes_stream(),
+            )
+                .await?
+        {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({ "stage": "followup_response" }),
+            );
+            return Ok((
+                Some(reason.clone()),
+                converter.request_usage(),
+                Some(reason),
+                first_output_at_ms,
+            ));
+        }
+        if !converter.saw_done() {
+            let failed = converter.fail(
+                "Web 搜索后的模型响应在完成事件前结束".to_string(),
+                Some("stream_incomplete".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({
+                    "stage": "followup_response",
+                    "reasonKind": "stream_incomplete"
+                }),
+            );
+            return Ok((
+                Some("二段响应缺少完成事件".to_string()),
+                converter.request_usage(),
+                None,
+                first_output_at_ms,
+            ));
+        }
+        if converter.parsed_chat_response().finish_reason.is_none() {
+            let failed = converter.fail(
+                "Web 搜索后的模型响应缺少 finish_reason".to_string(),
+                Some("stream_incomplete".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({
+                    "stage": "followup_response",
+                    "reasonKind": "missing_finish_reason"
+                }),
+            );
+            return Ok((
+                Some("二段响应缺少 finish_reason".to_string()),
+                converter.request_usage(),
+                None,
+                first_output_at_ms,
+            ));
+        }
+    } else {
+        let mut response = followup.take_response()?;
+        let body = crate::protocol_proxy::read_limited_upstream_body(
+            &mut response,
+            WEB_SEARCH_FOLLOWUP_BODY_LIMIT,
+        )
+        .await?;
+        let parsed = match crate::web_search::parse_chat_response(&body, &followup.content_type) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let failed = converter.fail(
+                    error.to_string(),
+                    Some("web_search_followup_invalid".to_string()),
+                );
+                stream.write_all(&failed).await?;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.failed",
+                    serde_json::json!({ "stage": "parse_followup" }),
+                );
+                return Ok((
+                    Some(error.to_string()),
+                    converter.request_usage(),
+                    Some(error.to_string()),
+                    first_output_at_ms,
+                ));
+            }
+        };
+        let output = converter.push_parsed_chat_response(&parsed);
+        stream.write_all(&output).await?;
+    }
+
+    let completed = converter.finish();
+    stream.write_all(&completed).await?;
+    record_chat_converter_usage(session_headers.thread_id, &converter);
+    Ok((
+        None,
+        converter.request_usage(),
+        None,
+        first_output_at_ms,
+    ))
+}
+
 // 沿用普通转发的首字口径：第一段非空上游 body；HTTP 头和空块不算。
 // 在写给下游之前发布，避免下游背压或长流让实时状态一直停在等待。
 fn observe_protocol_proxy_output(
@@ -8265,6 +8789,7 @@ mod tests {
             exec_adapted: false,
             exec_outcome: None,
             websocket: None,
+            web_search_context: None,
             response: None,
         };
         let usage = crate::request_log::final_response_usage(&serde_json::json!({
