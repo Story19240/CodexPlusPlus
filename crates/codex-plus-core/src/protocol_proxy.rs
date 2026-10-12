@@ -1804,7 +1804,19 @@ pub fn responses_to_chat_completions_with_options(
     body: Value,
     standard: bool,
 ) -> anyhow::Result<Value> {
-    responses_to_chat_completions_with_context(body, standard, false, false, false, false)
+    let execute_web_search = SettingsStore::default()
+        .load()
+        .unwrap_or_default()
+        .web_search
+        .enabled;
+    responses_to_chat_completions_with_context(
+        body,
+        standard,
+        false,
+        false,
+        false,
+        execute_web_search,
+    )
 }
 
 /// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
@@ -1834,6 +1846,36 @@ pub fn responses_to_chat_completions_for_relay_with_web_search(
     )
 }
 
+fn web_search_execution_enabled(
+    settings: &crate::settings::BackendSettings,
+    relay: &crate::settings::RelayProfile,
+    request_json: &Value,
+    request_path: &str,
+) -> bool {
+    settings.web_search.enabled
+        && relay.protocol == RelayProtocol::ChatCompletions
+        && request_has_native_web_search(request_json)
+        && !request_has_compaction_trigger(request_json)
+        && !is_responses_compact_proxy_path(request_path)
+}
+
+pub(crate) fn responses_to_chat_completions_with_web_search(
+    body: Value,
+    standard: bool,
+    execute_web_search: bool,
+) -> anyhow::Result<Value> {
+    responses_to_chat_completions_with_context(
+        body,
+        standard,
+        false,
+        false,
+        false,
+        execute_web_search,
+    )
+}
+
+/// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
+/// 不能仅凭模型名影响其它供应商。
 fn responses_to_chat_completions_with_context(
     mut body: Value,
     standard: bool,
@@ -2453,7 +2495,22 @@ pub struct UpstreamProxyResponse {
     pub(crate) exec_outcome: Option<crate::responses_exec_transport::ExecOutcome>,
     /// 原生 WS 的准备结果；HTTP 调用始终为 None。
     pub(crate) websocket: Option<Box<crate::responses_websocket::PreparedWebsocket>>,
+    /// live 上游响应需要由 launcher 做服务端 Web Search 流式编排时携带。
+    pub(crate) web_search_context: Option<WebSearchExecutionContext>,
     pub response: Option<reqwest::Response>,
+}
+
+/// launcher 继续执行 Web Search 所需的请求上下文；不包含客户端鉴权头。
+#[derive(Debug, Clone)]
+pub(crate) struct WebSearchExecutionContext {
+    pub(crate) relay: crate::settings::RelayProfile,
+    pub(crate) endpoint: String,
+    pub(crate) chat_request: Value,
+    pub(crate) original_request: Value,
+    pub(crate) settings: crate::settings::BackendSettings,
+    pub(crate) original_user_agent: Option<String>,
+    pub(crate) beta_features: Option<String>,
+    pub(crate) search_endpoint: Option<String>,
 }
 
 /// 网关模式：调用方已经选定唯一上游，代理只负责协议转换与发送。
@@ -2781,6 +2838,8 @@ pub struct ChatSseToResponsesConverter {
     utf8_remainder: Vec<u8>,
     state: ChatSseState,
     failed: bool,
+    defer_completion: bool,
+    saw_done: bool,
 }
 
 /// 原生 Responses 只旁路观察终止事件，不改写任何响应字节，也不保存诊断正文。
@@ -3695,6 +3754,7 @@ fn native_compaction_unsupported_result(
             }
         });
         Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 400,
             content_type: "application/json".to_string(),
             is_stream: false,
@@ -3898,6 +3958,8 @@ impl Default for ChatSseToResponsesConverter {
             utf8_remainder: Vec::new(),
             state: ChatSseState::default(),
             failed: false,
+            defer_completion: false,
+            saw_done: false,
         }
     }
 }
@@ -3916,6 +3978,19 @@ impl ChatSseToResponsesConverter {
             state: ChatSseState::with_request(original_request),
             ..Self::default()
         }
+    }
+
+    /// 服务端 Web Search 需要在 [DONE] 后继续二段模型输出，
+    /// 因此第一轮不能立即发送 response.completed。
+    pub(crate) fn with_web_search_orchestration(original_request: &Value) -> Self {
+        Self {
+            defer_completion: true,
+            ..Self::with_request(original_request)
+        }
+    }
+
+    pub(crate) fn saw_done(&self) -> bool {
+        self.saw_done
     }
 
     pub(crate) fn model(&self) -> &str {
@@ -3968,6 +4043,70 @@ impl ChatSseToResponsesConverter {
         output.into_bytes()
     }
 
+    /// 从已流式转换的第一轮 Chat SSE 中提取消息，用于构造二段请求。
+    pub(crate) fn parsed_chat_response(&self) -> crate::web_search::ParsedChatResponse {
+        self.state.parsed_chat_response()
+    }
+
+    /// 暂停第一轮流，保留 response.created 与已完成 item；
+    /// web_search_call 保持 in_progress，等待搜索结果后决定完成或失败。
+    pub(crate) fn pause_for_web_search(&mut self) -> Vec<u8> {
+        let mut output = String::new();
+        self.state.pause_for_web_search_into(&mut output);
+        output.into_bytes()
+    }
+
+    pub(crate) fn complete_web_search_calls(&mut self) -> Vec<u8> {
+        let mut output = String::new();
+        self.state
+            .complete_web_search_calls_into(&mut output, "completed");
+        output.into_bytes()
+    }
+
+    /// 搜索失败时也必须把 web_search_call 显式落盘为失败 item，不能静默丢弃。
+    pub(crate) fn fail_web_search_calls(
+        &mut self,
+        message: String,
+        error_type: Option<String>,
+    ) -> Vec<u8> {
+        let mut output = String::new();
+        self.state
+            .complete_web_search_calls_into(&mut output, "failed");
+        let mut bytes = output.into_bytes();
+        bytes.extend(self.fail(message, error_type));
+        bytes
+    }
+
+    /// 二段输出沿用同一个 response id 与 output_index 序列，不再发送 response.created。
+    pub(crate) fn resume_after_web_search(&mut self, first_response_id: &str) {
+        self.state.resume_after_web_search(first_response_id);
+        self.buffer.clear();
+        self.utf8_remainder.clear();
+        self.failed = false;
+        self.defer_completion = false;
+        self.saw_done = false;
+    }
+
+    /// 兼容二段上游返回 JSON：作为单块 Chat SSE 送入同一个续接转换器。
+    pub(crate) fn push_parsed_chat_response(
+        &mut self,
+        parsed: &crate::web_search::ParsedChatResponse,
+    ) -> Vec<u8> {
+        let chat_json = json!({
+            "id": parsed.id,
+            "model": parsed.model,
+            "choices": [{
+                "finish_reason": parsed.finish_reason,
+                "message": parsed.message
+            }],
+            "usage": parsed.usage
+        });
+        let mut block = String::from("data: ");
+        block.push_str(&chat_json.to_string());
+        block.push_str("\n\ndata: [DONE]\n\n");
+        self.push_bytes(block.as_bytes())
+    }
+
     pub fn fail(&mut self, message: String, error_type: Option<String>) -> Vec<u8> {
         let mut output = String::new();
         self.state.failed_into(&mut output, message, error_type);
@@ -3992,6 +4131,10 @@ impl ChatSseToResponsesConverter {
         }
         let data = data_parts.join("\n");
         if data.trim() == "[DONE]" {
+            self.saw_done = true;
+            if self.defer_completion {
+                return;
+            }
             self.state.finalize_into(output);
             return;
         }
@@ -4344,6 +4487,7 @@ async fn open_responses_proxy_request_with_extensions(
 /// 拓展网关中间件拒绝了这一步：回一个 Codex 能显示原因的 400 错误。
 fn extension_rejected_response(reason: &str) -> anyhow::Result<UpstreamProxyResponse> {
     Ok(UpstreamProxyResponse {
+        web_search_context: None,
         status_code: 400,
         content_type: "application/json".to_string(),
         is_stream: false,
@@ -4410,6 +4554,7 @@ async fn open_responses_proxy_request_once(
         Ok(binding) => binding,
         Err(error) => {
             return Ok(UpstreamProxyResponse {
+                web_search_context: None,
                 status_code: 400,
                 content_type: "application/json".to_string(),
                 is_stream: false,
@@ -4609,11 +4754,8 @@ async fn open_responses_proxy_request_once(
                 .map(|binding| binding.upstream_model.clone())
                 .or_else(|| aggregate_upstream_model_override(&settings, &relay)),
         };
-        let web_search_execution = settings.web_search.enabled
-            && relay.protocol == RelayProtocol::ChatCompletions
-            && request_has_native_web_search(&request_json)
-            && !request_has_compaction_trigger(&request_json)
-            && !is_responses_compact_proxy_path(request_path);
+        let web_search_execution =
+            web_search_execution_enabled(&settings, &relay, &request_json, request_path);
         let preserve_native_request = relay.protocol == RelayProtocol::Responses
             && (request_has_compaction_trigger(&request_json)
                 || is_responses_compact_proxy_path(request_path));
@@ -4932,6 +5074,7 @@ async fn open_responses_proxy_request_once(
             request_trace.attempts = request_attempt as u32;
             fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
             return Ok(UpstreamProxyResponse {
+                web_search_context: None,
                 status_code, content_type: "application/json".into(), is_stream: true, wire_api,
                 upstream_reasoning_included: false, compaction: false, native_compaction_passthrough: false,
                 buffered_body: None, stream_prefix: Vec::new(), request_trace: Some(request_trace),
@@ -5249,6 +5392,7 @@ async fn open_responses_proxy_request_once(
                     "application/json".to_string())
             };
             return Ok(UpstreamProxyResponse {
+                web_search_context: None,
                 status_code: code, content_type: response_type, is_stream: valid && stream_response,
                 wire_api, compaction: false, native_compaction_passthrough: valid && success,
                 upstream_reasoning_included,
@@ -5285,6 +5429,7 @@ async fn open_responses_proxy_request_once(
                     converter.finish()
                 } else { probed };
                 return Ok(UpstreamProxyResponse {
+                    web_search_context: None,
                     status_code,
                     is_stream: stream_response,
                     content_type,
@@ -5311,6 +5456,7 @@ async fn open_responses_proxy_request_once(
                             );
                         }
                         return Ok(UpstreamProxyResponse {
+                            web_search_context: None,
                             status_code,
                             is_stream: true,
                             content_type,
@@ -5332,6 +5478,7 @@ async fn open_responses_proxy_request_once(
                             crate::relay_rotation::record_relay_request_failure(&settings);
                         }
                         return Ok(UpstreamProxyResponse {
+                            web_search_context: None,
                             status_code,
                             is_stream: true,
                             content_type: "text/event-stream".to_string(),
@@ -5361,6 +5508,7 @@ async fn open_responses_proxy_request_once(
                 }
                 if !is_stream {
                     return Ok(UpstreamProxyResponse {
+                        web_search_context: None,
                         status_code,
                         is_stream: false,
                         content_type,
@@ -5379,6 +5527,7 @@ async fn open_responses_proxy_request_once(
                 }
                 if let Some(sse) = render_native_compaction_as_sse(&probed) {
                     return Ok(UpstreamProxyResponse {
+                        web_search_context: None,
                         status_code,
                         is_stream: true,
                         content_type: "text/event-stream".to_string(),
@@ -5404,6 +5553,7 @@ async fn open_responses_proxy_request_once(
                     continue;
                 }
                 return Ok(UpstreamProxyResponse {
+                    web_search_context: None,
                     status_code,
                     is_stream: false,
                     content_type,
@@ -5743,6 +5893,7 @@ async fn open_responses_proxy_request_once(
                     request_trace.attempts = request_attempt as u32;
                     fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
                     return Ok(UpstreamProxyResponse {
+                        web_search_context: None,
                         status_code,
                         is_stream: true,
                         content_type,
@@ -5923,8 +6074,67 @@ async fn open_responses_proxy_request_once(
                 .split(';')
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        let live_web_search = web_search_execution
+            && is_stream
+            && content_type.contains("text/event-stream")
+            && request_wants_stream(&request_json);
+        if live_web_search {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.enabled",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": relay.name,
+                    "provider": format!("{:?}", settings.web_search.provider),
+                    "resultLimit": settings.web_search.result_limit,
+                    "timeoutSeconds": settings.web_search.timeout_seconds
+                }),
+            );
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.native_tool_detected",
+                json!({
+                    "relayId": relay.id,
+                    "toolType": "web_search"
+                }),
+            );
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.first_response_received",
+                json!({
+                    "relayId": relay.id,
+                    "statusCode": status_code,
+                    "contentType": content_type,
+                    "stream": true
+                }),
+            );
+            return Ok(UpstreamProxyResponse {
+                web_search_context: Some(WebSearchExecutionContext {
+                    relay: relay.clone(),
+                    endpoint: endpoint.clone(),
+                    chat_request: upstream_body.clone(),
+                    original_request: request_json.clone(),
+                    settings,
+                    original_user_agent: original_user_agent.map(str::to_string),
+                    beta_features: beta_features.map(str::to_string),
+                    search_endpoint: None,
+                }),
+                status_code,
+                is_stream: true,
+                content_type,
+                wire_api,
+                compaction: is_compaction_request,
+                native_compaction_passthrough: false,
+                buffered_body: None,
+                stream_prefix,
+                request_trace: Some(request_trace),
+                upstream_reasoning_included,
+                exec_adapted,
+                exec_outcome: None,
+                websocket: None,
+                response: Some(upstream),
+            });
+        }
         if web_search_execution && (200..300).contains(&status_code) {
             let upstream = UpstreamProxyResponse {
+                web_search_context: None,
                 status_code,
                 is_stream: (is_stream && !json_compaction)
                     || content_type.contains("text/event-stream"),
@@ -5958,6 +6168,7 @@ async fn open_responses_proxy_request_once(
             .await;
         }
         return Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code,
             is_stream: (is_stream && !json_compaction)
                 || content_type.contains("text/event-stream"),
@@ -6376,6 +6587,7 @@ pub async fn open_models_proxy_request(
         .to_string();
 
     Ok(UpstreamProxyResponse {
+        web_search_context: None,
         status_code,
         is_stream: false,
         content_type,
@@ -6437,6 +6649,7 @@ pub async fn open_audio_transcriptions_proxy_request(
         .to_string();
 
     Ok(UpstreamProxyResponse {
+        web_search_context: None,
         status_code,
         is_stream: false,
         content_type,
@@ -6617,6 +6830,7 @@ async fn open_image_request_with_relay(
         .to_string();
 
     Ok(UpstreamProxyResponse {
+        web_search_context: None,
         status_code,
         is_stream: false,
         content_type,
@@ -6702,6 +6916,7 @@ async fn open_official_image_proxy_request(
         .to_string();
 
     Ok(UpstreamProxyResponse {
+        web_search_context: None,
         status_code,
         is_stream: false,
         content_type,
@@ -6737,6 +6952,75 @@ fn responses_request_header_timeout(is_stream: bool, compaction: bool, via_gatew
     } else {
         response_header_timeout(is_stream)
     }
+}
+
+/// launcher 已下发第一轮部分输出后，用该函数发起二段模型请求。
+pub(crate) async fn send_web_search_followup_request(
+    context: &WebSearchExecutionContext,
+    followup_request: &Value,
+    session_headers: ProxySessionHeaders<'_>,
+) -> anyhow::Result<UpstreamProxyResponse> {
+    let followup = match send_responses_upstream_request(
+        &context.relay,
+        &context.endpoint,
+        followup_request,
+        UpstreamWireApi::ChatCompletions,
+        true,
+        context.original_user_agent.as_deref(),
+        context.beta_features.as_deref(),
+        session_headers,
+        None,
+        stream_header_timeout(),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            crate::relay_rotation::record_relay_request_failure(&context.settings);
+            return Err(error);
+        }
+    };
+    let status_code = followup.status().as_u16();
+    let content_type = followup
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    crate::relay_rotation::record_relay_request_event(
+        &context.settings,
+        if (200..300).contains(&status_code) {
+            RotationEvent::Success
+        } else {
+            RotationEvent::Failure
+        },
+    );
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.followup_response",
+        json!({
+            "relayId": context.relay.id,
+            "statusCode": status_code,
+            "contentType": content_type,
+            "stream": content_type.contains("text/event-stream")
+        }),
+    );
+    Ok(UpstreamProxyResponse {
+        web_search_context: None,
+        status_code,
+        is_stream: content_type.contains("text/event-stream"),
+        content_type,
+        wire_api: UpstreamWireApi::ChatCompletions,
+        compaction: false,
+        native_compaction_passthrough: false,
+        upstream_reasoning_included: false,
+        buffered_body: None,
+        stream_prefix: Vec::new(),
+        request_trace: None,
+        exec_adapted: false,
+        exec_outcome: None,
+        websocket: None,
+        response: Some(followup),
+    })
 }
 
 pub async fn open_chat_completions_proxy_request(
@@ -6792,6 +7076,7 @@ pub async fn open_chat_completions_proxy_request(
         .to_string();
 
     Ok(UpstreamProxyResponse {
+        web_search_context: None,
         status_code,
         is_stream: is_stream || content_type.contains("text/event-stream"),
         content_type,
@@ -7379,6 +7664,7 @@ async fn execute_web_search_round(
     );
     if !(200..300).contains(&status_code) {
         return Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code,
             is_stream: false,
             content_type,
@@ -7399,6 +7685,7 @@ async fn execute_web_search_round(
     let target_stream = request_wants_stream(original_request);
     if target_stream && content_type.contains("text/event-stream") {
         return Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code,
             is_stream: true,
             content_type,
@@ -7451,6 +7738,7 @@ async fn execute_web_search_round(
     };
     if target_stream {
         Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code,
             is_stream: true,
             content_type: "text/event-stream; charset=utf-8".to_string(),
@@ -7468,6 +7756,7 @@ async fn execute_web_search_round(
         })
     } else {
         Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code,
             is_stream: false,
             content_type: "application/json; charset=utf-8".to_string(),
@@ -7496,6 +7785,7 @@ fn converted_chat_response(
     if is_stream && target_stream {
         let text = String::from_utf8_lossy(body);
         return Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             content_type: "text/event-stream; charset=utf-8".to_string(),
             is_stream: true,
@@ -7522,6 +7812,7 @@ fn converted_chat_response(
     )?;
     if target_stream {
         Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             content_type: "text/event-stream; charset=utf-8".to_string(),
             is_stream: true,
@@ -7539,6 +7830,7 @@ fn converted_chat_response(
         })
     } else {
         Ok(UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             content_type: "application/json; charset=utf-8".to_string(),
             is_stream: false,
@@ -7630,6 +7922,7 @@ fn web_search_failure_response(
         )
     };
     UpstreamProxyResponse {
+        web_search_context: None,
         status_code: 200,
         is_stream: target_stream,
         content_type,
@@ -8384,6 +8677,7 @@ struct ChatSseState {
     response_started: bool,
     completed: bool,
     response_id: String,
+    final_response_id: Option<String>,
     model: String,
     created_at: u64,
     next_output_index: u32,
@@ -8409,6 +8703,7 @@ impl Default for ChatSseState {
             response_started: false,
             completed: false,
             response_id: "resp_compat".to_string(),
+            final_response_id: None,
             model: String::new(),
             created_at: 0,
             next_output_index: 0,
@@ -9059,6 +9354,102 @@ impl ChatSseState {
         );
     }
 
+    fn parsed_chat_response(&self) -> crate::web_search::ParsedChatResponse {
+        let mut message = json!({ "role": "assistant" });
+        if !self.text.text.is_empty() {
+            message["content"] = json!(self.text.text);
+        }
+        if !self.reasoning.text.is_empty() {
+            message["reasoning_content"] = json!(self.reasoning.text);
+        }
+        if !self.tools.is_empty() {
+            let tool_calls = self
+                .tools
+                .values()
+                .map(|state| {
+                    json!({
+                        "id": state.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": state.name,
+                            "arguments": state.arguments
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            message["tool_calls"] = json!(tool_calls);
+        }
+        crate::web_search::ParsedChatResponse {
+            id: self.response_id.clone(),
+            model: self.model.clone(),
+            message,
+            finish_reason: self.finish_reason.clone(),
+            usage: self.latest_usage.clone(),
+        }
+    }
+
+    fn pause_for_web_search_into(&mut self, output: &mut String) {
+        self.ensure_response_started_into(output);
+        self.flush_inline_think_at_boundary_into(output);
+        self.finalize_reasoning_into(output);
+        self.finalize_text_into(output);
+        let keys: Vec<usize> = self.tools.keys().copied().collect();
+        for key in keys {
+            let state = self.tools.get(&key).expect("tool state exists");
+            if state.added && !state.done {
+                let output_index = state.output_index.unwrap_or(0);
+                push_tool_call_done_sse(output, state, output_index, &self.tool_context);
+            }
+        }
+    }
+
+    fn complete_web_search_calls_into(&mut self, output: &mut String, status: &str) {
+        let keys: Vec<usize> = self.tools.keys().copied().collect();
+        for key in keys {
+            if self.tools.get(&key).map(|state| state.done).unwrap_or(true) {
+                continue;
+            }
+            let output_index = match self.tools.get(&key).and_then(|state| state.output_index) {
+                Some(index) => index,
+                None => self.next_output_index(),
+            };
+            let state = self.tools.get_mut(&key).expect("tool state exists");
+            if state.output_index.is_none() {
+                state.output_index = Some(output_index);
+            }
+            let item = json!({
+                "id": web_search_item_id(&state.call_id),
+                "type": "web_search_call",
+                "status": status,
+                "call_id": state.call_id,
+                "action": web_search_action_from_arguments(&state.arguments)
+            });
+            state.done = true;
+            self.output_items.push((output_index, item.clone()));
+            push_sse(
+                output,
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": item
+                }),
+            );
+        }
+    }
+
+    fn resume_after_web_search(&mut self, first_response_id: &str) {
+        self.final_response_id = Some(first_response_id.to_string());
+        self.response_id = format!("{first_response_id}_followup");
+        self.completed = false;
+        self.text = TextItemState::default();
+        self.reasoning = ReasoningItemState::default();
+        self.inline_think = InlineThinkState::default();
+        self.tools.clear();
+        self.finish_reason = None;
+        self.latest_usage = None;
+    }
+
     fn completed_output_items(&self) -> Vec<Value> {
         let mut output_items = self.output_items.clone();
         output_items.sort_by_key(|(output_index, _)| *output_index);
@@ -9067,7 +9458,7 @@ impl ChatSseState {
 
     fn base_response(&self, status: &str, output: Vec<Value>) -> Value {
         json!({
-            "id": self.response_id,
+            "id": self.final_response_id.as_deref().unwrap_or(&self.response_id),
             "object": "response",
             "created_at": self.created_at,
             "status": status,
@@ -11992,6 +12383,19 @@ fn push_tool_call_done_sse(
     output_index: u32,
     tool_context: &CodexToolContext,
 ) {
+    if tool_context.is_builtin_web_search_proxy(&state.name) {
+        push_sse(
+            output,
+            "response.function_call_arguments.done",
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": state.item_id,
+                "output_index": output_index,
+                "arguments": state.arguments
+            }),
+        );
+        return;
+    }
     if tool_context.is_tool_search_proxy(&state.name) {
         push_sse(
             output,
@@ -12319,6 +12723,7 @@ fn reject_invalid_native_web_search_response(
 
 fn invalid_web_search_output_item(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("web_search_call")
+        && item.get("status").and_then(Value::as_str) != Some("completed")
 }
 
 fn tool_call_item_id(call_id: &str, name: &str, tool_context: &CodexToolContext) -> String {

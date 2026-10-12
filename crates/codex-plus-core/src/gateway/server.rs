@@ -604,6 +604,7 @@ fn cooling_response(
     trace: crate::request_log::RequestTrace,
 ) -> UpstreamProxyResponse {
     UpstreamProxyResponse {
+        web_search_context: None,
         status_code: 429,
         content_type: JSON.to_string(),
         is_stream: false,
