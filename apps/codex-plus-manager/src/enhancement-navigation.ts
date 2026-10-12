@@ -1,6 +1,11 @@
 export type ManagerNavigationIntent = {
   page: "settings" | "enhance" | "pluginMarket" | "weixin";
-  /** 旧版悬浮球 / Codex 设置页发出的分节（stepwise / dictation）。服务配置已搬进 Codex，管理器忽略它。 */
+  /**
+   * 旧版悬浮球 / 内置 Codex++ 设置页发出的分节（stepwise / dictation / webSearch）。
+   *
+   * 内置增强现在在 Codex 自己的 Codex++ 设置页里编辑，管理器的「Codex 增强」页只保留总开关
+   * 与独立模式补丁，不再按分节展示服务配置。
+   */
   section?: string;
 };
 
