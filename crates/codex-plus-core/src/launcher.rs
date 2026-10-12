@@ -3662,12 +3662,27 @@ async fn handle_protocol_proxy_connection_inner(
             return Ok(());
         }
         let stream_prefix = std::mem::take(&mut upstream.stream_prefix);
+        let buffered = upstream.buffered_body.take();
         // 拓展的网关响应流中间件：在 Codex++ 自己的转换之后、写给 Codex 之前改写事件。
         let mut sink = ExtensionResponseSink::new(stream, path, request_json.as_ref()).await;
         let response_unmodified = sink.filter.is_none();
         let mut final_usage = None;
-        let (failure, usage, failure_detail, first_output_at_ms) =
-            forward_protocol_proxy_stream_for_client_with_live_request(
+        let forwarded = match buffered {
+            // Web 搜索编排会先读完第一轮 Chat 流再判断是否出现工具调用。
+            // 没有工具调用时，protocol_proxy 已经把完整 Responses SSE 放进缓冲；
+            // 这里必须直接下发，不能再要求一个仍可流式读取的 reqwest response。
+            Some(body) => forward_buffered_protocol_proxy_stream(
+                &mut sink,
+                &body,
+                upstream.wire_api,
+                request_json.as_ref(),
+                session_headers.thread_id,
+                foreign_client,
+                Some(live_request_id.as_str()),
+                &mut final_usage,
+            )
+            .await?,
+            None => forward_protocol_proxy_stream_for_client_with_live_request(
                 &mut sink,
                 &stream_prefix,
                 upstream.take_response()?,
@@ -3678,7 +3693,9 @@ async fn handle_protocol_proxy_connection_inner(
                 Some(live_request_id.as_str()),
                 &mut final_usage,
             )
-            .await?;
+            .await?,
+        };
+        let (failure, usage, failure_detail, first_output_at_ms) = forwarded;
         sink.finish().await?;
         if !response_unmodified {
             final_usage = None;
@@ -6146,6 +6163,44 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     *final_response_usage = converter.final_response_usage();
     // 流式 Chat 上游的用量也要进请求日志和网关用量统计（#2803）。
     Ok((None, converter.request_usage(), None, first_output_at_ms))
+}
+
+/// 首轮已被 Web 搜索编排完整读完、转成 Responses SSE 的缓冲正文。
+/// 没有工具调用时按普通 Responses 流的口径下发并记录终态用量。
+#[allow(clippy::too_many_arguments)]
+async fn forward_buffered_protocol_proxy_stream<S: SseSink>(
+    stream: &mut S,
+    body: &[u8],
+    wire_api: crate::protocol_proxy::UpstreamWireApi,
+    request: Option<&Value>,
+    thread_id: Option<&str>,
+    foreign_client: bool,
+    live_request_id: Option<&str>,
+    final_response_usage: &mut Option<crate::request_log::FinalResponseUsage>,
+) -> anyhow::Result<(
+    Option<String>,
+    Option<crate::request_log::RequestUsage>,
+    Option<String>,
+    Option<u64>,
+)> {
+    if wire_api != crate::protocol_proxy::UpstreamWireApi::Responses {
+        stream.send(body).await?;
+        return Ok((None, None, None, None));
+    }
+    let mut first_output_at_ms = None;
+    observe_protocol_proxy_output(body, &mut first_output_at_ms, live_request_id);
+    let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::for_request(request)
+        .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
+        .stripping_backend_events(foreign_client);
+    let mut output = transformer.push_bytes(body);
+    output.extend(transformer.flush_pending());
+    if !output.is_empty() {
+        stream.send(&output).await?;
+    }
+    let usage = transformer.take_usage();
+    let detail = transformer.take_failure_detail();
+    *final_response_usage = transformer.final_response_usage();
+    Ok((None, usage, detail, first_output_at_ms))
 }
 
 // 沿用普通转发的首字口径：第一段非空上游 body；HTTP 头和空块不算。
@@ -10640,7 +10695,10 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_stream_tests {
-    use super::{forward_protocol_proxy_stream, non_stream_body_to_responses};
+    use super::{
+        forward_buffered_protocol_proxy_stream, forward_protocol_proxy_stream,
+        non_stream_body_to_responses,
+    };
     use crate::protocol_proxy::UpstreamWireApi;
     use serde_json::Value;
     use std::time::Duration;
@@ -10929,6 +10987,39 @@ mod proxy_stream_tests {
                 assert!(output.contains("event: response.failed"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_web_search_response_is_sent_without_live_response() {
+        let mut final_usage = None;
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            forward_buffered_protocol_proxy_stream(
+                &mut writer,
+                &b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                UpstreamWireApi::Responses,
+                None,
+                None,
+                false,
+                None,
+                &mut final_usage,
+            )
+            .await
+            .unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("Content-Type: text/event-stream; charset=utf-8"));
+        assert!(response.contains("event: response.completed"));
     }
 
     #[tokio::test]
