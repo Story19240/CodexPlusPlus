@@ -9,13 +9,35 @@ import { test } from "node:test";
 const source = await readFile(new URL("../../../scripts/installer/macos/package-dmg.sh", import.meta.url), "utf8");
 const start = source.indexOf('DMG_WORK_DIR="$(mktemp');
 assert.ok(start >= 0, "the real DMG lifecycle must be exercised");
-const bash = process.platform === "win32"
-  ? spawnSync("where.exe", ["bash.exe"], { encoding: "utf8" }).stdout
-      .split(/\r?\n/)
-      .find((path) => /\\Git\\(?:usr\\)?bin\\bash\.exe$/i.test(path))
-      ?? join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "bash.exe")
-  : "/bin/bash";
-const bashExists = existsSync(bash);
+function resolveBashPath(): string {
+  if (process.platform !== "win32") {
+    return "/bin/bash";
+  }
+  const whereBash = spawnSync("where.exe", ["bash.exe"], { encoding: "utf8" }).stdout || "";
+  const found = whereBash
+    .split(/\r?\n/)
+    .find((path) => /\\Git\\(?:usr\\)?bin\\bash\.exe$/i.test(path));
+  if (found && existsSync(found)) return found;
+
+  const whereGit = spawnSync("where.exe", ["git.exe"], { encoding: "utf8" }).stdout || "";
+  for (const line of whereGit.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const gitDir = resolve(dirname(trimmed), "..");
+    for (const sub of [join("bin", "bash.exe"), join("usr", "bin", "bash.exe")]) {
+      const candidate = join(gitDir, sub);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+
+  const defaultGit = join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "bash.exe");
+  if (existsSync(defaultGit)) return defaultGit;
+
+  return "bash";
+}
+
+const bash = resolveBashPath();
+const bashExists = process.platform !== "win32" || existsSync(bash);
 const maybeTest = bashExists
   ? test
   : (name: string, fn: () => Promise<void> | void) =>
