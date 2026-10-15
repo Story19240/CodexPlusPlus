@@ -893,6 +893,7 @@ async fn transcribe_recording(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(settings.timeout_seconds.clamp(1, 600)))
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|_| DictationError::new(502, "无法创建语音服务连接"))?;
     let mut request = client
