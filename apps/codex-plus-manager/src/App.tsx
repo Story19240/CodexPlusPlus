@@ -196,6 +196,13 @@ import {
   type DictationSettings,
 } from "./dictation-settings";
 import {
+  defaultWebSearchSettings,
+  normalizeWebSearchSettings,
+  webSearchSettingsIssue,
+  type WebSearchSettings,
+  type WebSearchSettingsIssue,
+} from "./web-search-settings";
+import {
   builtinEntryToImportDocument,
   builtinRowBackfillValue,
   clearModelMetadataForSlug,
@@ -555,6 +562,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   claudeDesktopLocal?: ClaudeLocalConfig;
   codexExtraArgs: string[];
   dictation: DictationSettings;
+  webSearch: WebSearchSettings;
   providerSyncEnabled: boolean;
   /** 「启动前修复会话索引」与 providerSyncEnabled 分开（#2846）：只补投影、不改会话归属。 */
   sessionIndexRepairEnabled?: boolean;
@@ -1653,6 +1661,7 @@ const defaultSettings: BackendSettings = {
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
   dictation: defaultDictationSettings(),
+  webSearch: defaultWebSearchSettings(),
   providerSyncEnabled: false,
   sessionIndexRepairEnabled: true,
   threadModelFollowSwitchEnabled: false,
@@ -3605,6 +3614,11 @@ export function App() {
 
   const saveSettings = async () => {
     const next = normalizeSettings(settingsForm);
+    const webSearchIssue = webSearchSettingsValidationMessage(webSearchSettingsIssue(next.webSearch));
+    if (webSearchIssue) {
+      showNotice(t("Web 搜索"), webSearchIssue, "failed");
+      return;
+    }
     const result = await run(() => call<SettingsResult>("save_settings", { settings: next }));
     if (result) {
       if (isSuccessStatus(result.status)) {
@@ -3619,6 +3633,11 @@ export function App() {
 
   const saveSettingsValue = async (next: BackendSettings, silent = true) => {
     const normalized = normalizeSettings(next);
+    const webSearchIssue = webSearchSettingsValidationMessage(webSearchSettingsIssue(normalized.webSearch));
+    if (webSearchIssue) {
+      showNotice(t("Web 搜索"), webSearchIssue, "failed");
+      return null;
+    }
     const result = await run(() => call<SettingsResult>("save_settings", { settings: normalized }));
     if (result && isSuccessStatus(result.status)) {
       const saved = normalizeSettings(result.settings);
@@ -3670,6 +3689,8 @@ export function App() {
   /// 草稿仍是「有修改」，由页面下一轮再存。
   const autoSaveSettings = async (snapshot: BackendSettings): Promise<AutoSaveOutcome> => {
     const normalized = normalizeSettings(snapshot);
+    const webSearchIssue = webSearchSettingsValidationMessage(webSearchSettingsIssue(normalized.webSearch));
+    if (webSearchIssue) return { status: "invalid", message: webSearchIssue };
     try {
       const result = await call<SettingsResult>("save_settings", { settings: normalized });
       if (!isSuccessStatus(result.status)) return { status: "failed", message: result.message };
@@ -8967,6 +8988,114 @@ function AutoSaveStatus({ state }: { state: AutoSaveState }) {
   );
 }
 
+/// 服务端 Web 搜索的供应商、密钥与执行预算设置。
+function WebSearchSettingsPanel({ form, onFormChange }: {
+  form: BackendSettings;
+  onFormChange: (value: BackendSettings) => void;
+}) {
+  const updateWebSearch = (patch: Partial<WebSearchSettings>) => onFormChange({
+    ...form,
+    webSearch: { ...form.webSearch, ...patch },
+  });
+  const issue = webSearchSettingsValidationMessage(webSearchSettingsIssue(form.webSearch));
+  const providerKey = form.webSearch.provider === "exa"
+    ? form.webSearch.exaApiKey
+    : form.webSearch.tavilyApiKey;
+  const providerKeyEnv = form.webSearch.provider === "exa"
+    ? form.webSearch.exaApiKeyEnv
+    : form.webSearch.tavilyApiKeyEnv;
+  return (
+    <Panel className="enhance-service-panel">
+      <CardHead title={t("Web 搜索")} detail={t("为 Chat Completions 上游执行原生 web_search。")} />
+      <CardContent className="settings-content">
+        <div className="settings-block enhance-service-block" id="enhance-web-search">
+          <FeatureToggle
+            title={t("启用服务端 Web 搜索")}
+            detail={t("模型请求 web_search 时，由 Codex++ 调用搜索服务并把结果回填给模型。")}
+            disabled={!form.enhancementsEnabled}
+            checked={form.webSearch.enabled}
+            onChange={(enabled) => updateWebSearch({ enabled })}
+          />
+          <div className="form-row">
+            <Field label={t("搜索提供商")}>
+              <AppSelect
+                value={form.webSearch.provider}
+                onChange={(value) => updateWebSearch({ provider: value })}
+                options={[
+                  { value: "exa", label: "Exa" },
+                  { value: "tavily", label: "Tavily" },
+                ]}
+              />
+            </Field>
+            <Field label={t("结果数量")}>
+              <Input
+                type="number"
+                min={1}
+                max={20}
+                value={form.webSearch.resultLimit}
+                onChange={(event) => updateWebSearch({ resultLimit: clampNumber(Number(event.currentTarget.value), 1, 20) })}
+              />
+            </Field>
+          </div>
+          <Field label="API Key">
+            <Input
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={providerKey}
+              onChange={(event) => updateWebSearch(
+                form.webSearch.provider === "exa"
+                  ? { exaApiKey: event.currentTarget.value }
+                  : { tavilyApiKey: event.currentTarget.value },
+              )}
+            />
+          </Field>
+          <details className="stepwise-advanced enhance-service-advanced">
+            <summary>{t("高级参数")}</summary>
+            <div className="form-row">
+              <Field label={t("API Key 环境变量")}>
+                <Input
+                  value={providerKeyEnv}
+                  spellCheck={false}
+                  placeholder={form.webSearch.provider === "exa" ? "EXA_API_KEY" : "TAVILY_API_KEY"}
+                  onChange={(event) => updateWebSearch(
+                    form.webSearch.provider === "exa"
+                      ? { exaApiKeyEnv: event.currentTarget.value }
+                      : { tavilyApiKeyEnv: event.currentTarget.value },
+                  )}
+                />
+              </Field>
+              <Field label={t("搜索超时（秒）")}>
+                <Input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={form.webSearch.timeoutSeconds}
+                  onChange={(event) => updateWebSearch({ timeoutSeconds: clampNumber(Number(event.currentTarget.value), 1, 60) })}
+                />
+              </Field>
+              <Field label={t("最大搜索轮数")}>
+                <Input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={form.webSearch.maxRounds}
+                  onChange={(event) => updateWebSearch({ maxRounds: clampNumber(Number(event.currentTarget.value), 1, 10) })}
+                />
+              </Field>
+            </div>
+          </details>
+          {issue ? <p className="field-hint" role="alert">{issue}</p> : null}
+          <div className="hint-line enhance-service-note">
+            <Info className="h-4 w-4" />
+            <span>{t("仅 Chat Completions 供应商会使用此能力；Responses 原生搜索仍由上游执行。查询词会发送到所选搜索服务。")}</span>
+          </div>
+        </div>
+      </CardContent>
+    </Panel>
+  );
+}
+
 /// 设置表单的自动保存：改动后稍等片刻写入，替代原来的「保存设置」按钮。
 /// 做成组件而不是在各页面里直接调用 hook，方便在列表、面板等位置按需插入。
 function SettingsAutoSave({ dirty, form, actions, className = "" }: {
@@ -9078,6 +9207,7 @@ function EnhanceScreen({
           </span>
         </div>
       </CxCard>
+      <WebSearchSettingsPanel form={form} onFormChange={onFormChange} />
       <FeatureGroup id="enhance-group-standalone" title={t(standaloneGroup.title)} detail={t(standaloneGroup.description ?? "")}>
         {standaloneCards.map((card) => (card.item ? (
           <EnhancementSettingControl key={card.id} item={card.item} form={form} onFormChange={onFormChange} masterEnabled={masterEnabled} />
@@ -18366,6 +18496,7 @@ function normalizeSettings(settings: BackendSettings): BackendSettings {
     weixinConnectReasoningEffort: (settings.weixinConnectReasoningEffort || "").trim(),
     weixinConnectProjectId: (settings.weixinConnectProjectId || "").trim(),
     dictation: normalizeDictationSettings(settings.dictation),
+    webSearch: normalizeWebSearchSettings(settings.webSearch),
     relayProfilesEnabled: settings.relayProfilesEnabled !== false,
     protocolProxyAutoRetry: settings.protocolProxyAutoRetry !== false,
     // 默认关闭（opt-in），只有显式开启才生效。
@@ -18396,6 +18527,12 @@ function normalizeSettings(settings: BackendSettings): BackendSettings {
     relayProfiles: profiles,
     activeRelayId,
   });
+}
+
+function webSearchSettingsValidationMessage(issue: WebSearchSettingsIssue | null): string | null {
+  if (issue === "apiKey") return t("启用 Web 搜索时需要填写 API Key 或环境变量名称。");
+  if (issue === "apiKeyEnv") return t("Web 搜索 API Key 环境变量名称只能包含字母、数字和下划线，且不能以数字开头。");
+  return null;
 }
 
 function normalizeStepwiseProtocol(value: StepwiseProtocol | undefined): StepwiseProtocol {
