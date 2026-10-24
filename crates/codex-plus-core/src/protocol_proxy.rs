@@ -4005,6 +4005,10 @@ impl ChatSseToResponsesConverter {
         self.state.latest_usage.as_ref()
     }
 
+    pub(crate) fn turn_usage(&self) -> Option<&Value> {
+        self.state.turn_usage.as_ref()
+    }
+
     /// 本次请求的用量（请求日志 / 网关用量统计用），按上游原始 usage 解析，
     /// 口径与非流式请求一致（#2803）。
     pub(crate) fn request_usage(&self) -> Option<crate::request_log::RequestUsage> {
@@ -7647,6 +7651,13 @@ async fn execute_web_search_round(
             }
         };
     if search_calls.is_empty() {
+        if let Some(usage) = first_response.usage.as_ref() {
+            crate::context_usage::record_usage(
+                session_headers.thread_id,
+                &first_response.model,
+                usage,
+            );
+        }
         return converted_chat_response(
             &first_body,
             &first_content_type,
@@ -7706,6 +7717,14 @@ async fn execute_web_search_round(
             web_search_results_response_item(&response_json, &search_outputs);
         if let Some(output) = response_json.get_mut("output").and_then(Value::as_array_mut) {
             output.push(search_results_item);
+        }
+
+        if let Some(usage) = first_response.usage.as_ref() {
+            crate::context_usage::record_usage(
+                session_headers.thread_id,
+                &first_response.model,
+                usage,
+            );
         }
 
         let target_stream = request_wants_stream(original_request);
@@ -7861,6 +7880,9 @@ async fn execute_web_search_round(
             ));
         }
     };
+    if let Some(usage) = parsed.usage.as_ref() {
+        crate::context_usage::record_usage(session_headers.thread_id, &parsed.model, usage);
+    }
     let response_json = match chat_completion_to_response_with_request(
         chat_json_from_parsed(&parsed),
         original_request,
@@ -8855,6 +8877,7 @@ struct ChatSseState {
     final_response_usage: Option<crate::request_log::FinalResponseUsage>,
     /// 进行 web search 后再请求模型时，二段 usage 需要累加到这一段之上。
     usage_baseline: Option<Value>,
+    turn_usage: Option<Value>,
     finish_reason: Option<String>,
     /// 上游拒绝说明（delta.refusal），issue #3301：结束时透给用户。
     refusal: Option<String>,
@@ -8881,6 +8904,7 @@ impl Default for ChatSseState {
             upstream_usage: None,
             final_response_usage: None,
             usage_baseline: None,
+            turn_usage: None,
             finish_reason: None,
             refusal: None,
             tool_context: CodexToolContext::default(),
@@ -8915,7 +8939,11 @@ impl ChatSseState {
 
         if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
             let current_usage = chat_usage_to_responses_usage(Some(usage));
-            self.latest_usage = Some(match self.usage_baseline.as_ref() {
+            // latest_usage 只保留最近一轮上游请求：response.completed 与
+            // context_usage 锚点都把它当作“当前上下文”解读。跨轮真实累计
+            // 单独记录到 turn_usage，供计费诊断观测。
+            self.latest_usage = Some(current_usage.clone());
+            self.turn_usage = Some(match self.usage_baseline.as_ref() {
                 Some(base_usage) => merge_responses_usage(base_usage, &current_usage),
                 None => current_usage,
             });
@@ -9804,8 +9832,8 @@ impl ChatSseState {
         self.inline_think = InlineThinkState::default();
         self.tools.clear();
         self.finish_reason = None;
-        self.usage_baseline = self.latest_usage.clone();
-        self.latest_usage = self.usage_baseline.clone();
+        self.usage_baseline = self.turn_usage.clone();
+        self.latest_usage = None;
     }
 
     fn completed_output_items(&self) -> Vec<Value> {
