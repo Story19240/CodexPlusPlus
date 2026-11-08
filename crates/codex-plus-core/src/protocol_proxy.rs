@@ -3783,6 +3783,7 @@ fn native_compaction_unsupported_result(
             exec_outcome: None,
             websocket: None,
             response: None,
+            web_search_context: None,
         })
     } else {
         Err(error)
@@ -4650,6 +4651,7 @@ async fn open_responses_proxy_request_once(
                 exec_outcome: None,
                 websocket: None,
                 response: None,
+                web_search_context: None,
             });
         }
     };
@@ -5154,6 +5156,7 @@ async fn open_responses_proxy_request_once(
                 upstream_reasoning_included: false, compaction: false, native_compaction_passthrough: false,
                 buffered_body: None, stream_prefix: Vec::new(), request_trace: Some(request_trace),
                 exec_adapted: false, exec_outcome: None, websocket, response,
+                web_search_context: None,
             });
         }
         let mut key = None;
@@ -5474,6 +5477,7 @@ async fn open_responses_proxy_request_once(
                 buffered_body: Some(body), exec_adapted: false, exec_outcome: None, websocket: None, response: None,
                 stream_prefix: Vec::new(),
                 request_trace: None,
+                web_search_context: None,
             });
         }
         if probe_native_compaction {
@@ -5519,6 +5523,7 @@ async fn open_responses_proxy_request_once(
                     exec_outcome: None,
                     websocket: None,
                     response: None,
+                    web_search_context: None,
                 });
             }
             if success && stream_response {
@@ -5546,6 +5551,7 @@ async fn open_responses_proxy_request_once(
                             exec_outcome: None,
                             websocket: None,
                             response: None,
+                            web_search_context: None,
                         });
                     }
                     None => {
@@ -5568,6 +5574,7 @@ async fn open_responses_proxy_request_once(
                             exec_outcome: None,
                             websocket: None,
                             response: None,
+                            web_search_context: None,
                         });
                     }
                     Some(_) => {}
@@ -5598,6 +5605,7 @@ async fn open_responses_proxy_request_once(
                         exec_outcome: None,
                         websocket: None,
                         response: None,
+                        web_search_context: None,
                     });
                 }
                 if let Some(sse) = render_native_compaction_as_sse(&probed) {
@@ -5617,6 +5625,7 @@ async fn open_responses_proxy_request_once(
                         exec_outcome: None,
                         websocket: None,
                         response: None,
+                        web_search_context: None,
                     });
                 }
             }
@@ -5643,6 +5652,7 @@ async fn open_responses_proxy_request_once(
                     exec_outcome: None,
                     websocket: None,
                     response: None,
+                    web_search_context: None,
                 });
             }
 
@@ -5983,6 +5993,7 @@ async fn open_responses_proxy_request_once(
                         exec_outcome: None,
                         websocket: None,
                         response: None,
+                        web_search_context: None,
                     });
                 }
                 BufferedResponsesStream::Overflow {
@@ -6921,6 +6932,7 @@ async fn open_image_request_with_relay(
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
+        web_search_context: None,
     })
 }
 
@@ -7007,6 +7019,7 @@ async fn open_official_image_proxy_request(
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
+        web_search_context: None,
     })
 }
 
@@ -7168,6 +7181,7 @@ pub async fn open_chat_completions_proxy_request(
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
+        web_search_context: None,
     })
 }
 
@@ -8444,6 +8458,7 @@ fn converted_chat_response(
             exec_outcome: None,
             websocket: None,
             response: None,
+            web_search_context: None,
         });
     }
 
@@ -8469,6 +8484,7 @@ fn converted_chat_response(
             exec_outcome: None,
             websocket: None,
             response: None,
+            web_search_context: None,
         })
     } else {
         Ok(UpstreamProxyResponse {
@@ -8487,6 +8503,7 @@ fn converted_chat_response(
             exec_outcome: None,
             websocket: None,
             response: None,
+            web_search_context: None,
         })
     }
 }
@@ -8604,6 +8621,7 @@ fn web_search_failure_response(
         exec_outcome: None,
         websocket: None,
         response: None,
+        web_search_context: None,
     }
 }
 
@@ -15978,6 +15996,10 @@ mod response_compatibility_tests {
             native_compaction_passthrough: false,
             buffered_body: Some(serde_json::to_vec(&first_chat_response).unwrap()),
             response: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
         let chat_request = json!({
             "model": "fixture-model",
@@ -18629,6 +18651,7 @@ mod parallel_tool_call_pairing_tests {
                 false,
                 None,
                 ProxySessionHeaders::default(),
+                false,
             )
                 .await
                 .unwrap();
@@ -18653,21 +18676,21 @@ mod parallel_tool_call_pairing_tests {
         let review = || json!({"model": "codex-auto-review", "input": "review"});
 
         let (_, out, _, _) =
-            upstream_request_parts(&relay, review(), "/v1/responses", None, false, None, ProxySessionHeaders::default())
+            upstream_request_parts(&relay, review(), "/v1/responses", None, false, None, ProxySessionHeaders::default(), false)
                 .await
                 .unwrap();
         assert_eq!(out["model"], "codex-auto-review");
 
         relay.auto_review_model = " deepseek-v4-flash ".into();
         let (_, out, _, _) =
-            upstream_request_parts(&relay, review(), "/v1/responses", None, false, None, ProxySessionHeaders::default())
+            upstream_request_parts(&relay, review(), "/v1/responses", None, false, None, ProxySessionHeaders::default(), false)
                 .await
                 .unwrap();
         assert_eq!(out["model"], "deepseek-v4-flash");
 
         let normal = json!({"model": "deepseek-v4-pro", "input": "hi"});
         let (_, out, _, _) =
-            upstream_request_parts(&relay, normal, "/v1/responses", None, false, None, ProxySessionHeaders::default())
+            upstream_request_parts(&relay, normal, "/v1/responses", None, false, None, ProxySessionHeaders::default(), false)
                 .await
                 .unwrap();
         assert_eq!(out["model"], "deepseek-v4-pro");
@@ -18698,7 +18721,7 @@ mod parallel_tool_call_pairing_tests {
             "tool_choice": {"type": "image_generation"}
         });
         let run = |relay: crate::settings::RelayProfile, body: Value| async move {
-            upstream_request_parts(&relay, body, "/v1/responses", None, false, None, ProxySessionHeaders::default())
+            upstream_request_parts(&relay, body, "/v1/responses", None, false, None, ProxySessionHeaders::default(), false)
                 .await
                 .unwrap()
                 .1
@@ -18769,6 +18792,7 @@ mod parallel_tool_call_pairing_tests {
             false,
             None,
             ProxySessionHeaders::default(),
+            false,
         ).await.unwrap();
         assert_eq!(out["input"][0]["content"][1]["detail"], "original");
 
@@ -18782,6 +18806,7 @@ mod parallel_tool_call_pairing_tests {
             false,
             None,
             ProxySessionHeaders::default(),
+            false,
         ).await.unwrap();
         let image = &out["input"][0]["content"][1];
         assert_eq!(image["type"], "input_image");
@@ -18818,6 +18843,7 @@ mod parallel_tool_call_pairing_tests {
             false,
             None,
             ProxySessionHeaders::default(),
+            false,
         ).await.unwrap();
 
         assert_eq!(out["input"][1]["type"], "function_call_output");
@@ -18992,6 +19018,7 @@ mod callless_function_output_tests {
             false,
             None,
             ProxySessionHeaders::default(),
+            false,
         )
         .await
         .unwrap();

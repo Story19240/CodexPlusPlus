@@ -1,8 +1,8 @@
 # Web Search 功能验证报告
 
-日期：2026-10-12  
-分支：`codex/add-web-search`  
-功能提交：`8b60569 feat(protocol): execute web search through Exa or Tavily`  
+日期：2026-10-12
+分支：`codex/add-web-search`
+功能提交：`8b60569 feat(protocol): execute web search through Exa or Tavily`
 修复提交：`7782c8b fix(protocol): forward buffered web search streams`
 
 ## 1. 验证范围
