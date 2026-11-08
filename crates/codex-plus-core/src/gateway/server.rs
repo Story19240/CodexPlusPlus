@@ -608,6 +608,7 @@ fn cooling_response(wait: std::time::Duration) -> UpstreamProxyResponse {
         exec_outcome: None,
         websocket: None,
         response: None,
+        web_search_context: None,
     }
 }
 

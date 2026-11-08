@@ -11761,6 +11761,12 @@ mod proxy_stream_tests {
             buffered_body: None,
             response: Some(first_response),
             web_search_context: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -11808,9 +11814,10 @@ mod proxy_stream_tests {
             session_id: None,
             thread_id: Some("web-search-latest-round-usage"),
             opencode_session: None,
+            client_identity: &[],
         };
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -11998,6 +12005,10 @@ mod proxy_stream_tests {
             web_search_context: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -12044,7 +12055,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -12199,6 +12210,10 @@ mod proxy_stream_tests {
             web_search_context: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -12243,7 +12258,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -12383,6 +12398,8 @@ mod proxy_stream_tests {
             request_trace: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -12427,7 +12444,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -12541,6 +12558,10 @@ mod proxy_stream_tests {
             web_search_context: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -12588,7 +12609,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -12729,6 +12750,10 @@ mod proxy_stream_tests {
             web_search_context: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -12773,7 +12798,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -12934,6 +12959,10 @@ mod proxy_stream_tests {
             web_search_context: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -12978,7 +13007,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -13124,6 +13153,10 @@ mod proxy_stream_tests {
             web_search_context: None,
             exec_adapted: false,
             exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -13171,7 +13204,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
@@ -13291,6 +13324,12 @@ mod proxy_stream_tests {
             buffered_body: None,
             response: Some(first_response),
             web_search_context: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            websocket: None,
         };
 
         let mut settings = BackendSettings::default();
@@ -13338,7 +13377,7 @@ mod proxy_stream_tests {
             .unwrap();
         let (mut writer, _) = downstream.accept().await.unwrap();
         let forwarded = tokio::spawn(async move {
-            let failure = forward_web_search_protocol_proxy_stream(
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
                 &mut writer,
                 &mut upstream,
                 context,
