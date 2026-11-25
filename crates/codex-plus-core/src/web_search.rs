@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::settings::{WebSearchProvider, WebSearchSettings};
 
@@ -11,6 +14,7 @@ const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
 const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
 pub const MAX_WEB_SEARCH_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_TEXT_CHARS: usize = 2000;
+const MAX_CONCURRENT_WEB_SEARCH_CALLS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSearchResult {
@@ -212,17 +216,37 @@ pub(crate) async fn execute_web_search_calls_at(
     calls: &[WebSearchToolCall],
     search_endpoint: Option<&str>,
 ) -> anyhow::Result<Vec<WebSearchToolOutput>> {
-    let mut outputs = Vec::new();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_WEB_SEARCH_CALLS));
+    let mut searches = Vec::with_capacity(calls.len());
     for call in calls {
-        let results = match search_endpoint {
-            Some(endpoint) => execute_web_search_at(settings, &call.query, endpoint).await,
-            None => execute_web_search(settings, &call.query).await,
-        }
-        .with_context(|| format!("web_search 调用 {} 执行失败", call.call_id))?;
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .context("获取 Web 搜索并发额度失败")?;
+        searches.push(async move {
+            let _permit = permit;
+            let results = match search_endpoint {
+                Some(endpoint) => execute_web_search_at(settings, &call.query, endpoint).await,
+                None => execute_web_search(settings, &call.query).await,
+            };
+            (call, results)
+        });
+    }
+
+    let mut outputs = Vec::with_capacity(calls.len());
+    for (call, result) in join_all(searches).await {
+        let content = match result {
+            Ok(results) => format_search_results(&call.query, &results),
+            Err(error) => format!(
+                "Web search failed for query: {}\nError: {error:#}",
+                call.query
+            ),
+        };
         outputs.push(WebSearchToolOutput {
             call_id: call.call_id.clone(),
             query: call.query.clone(),
-            content: format_search_results(&call.query, &results),
+            content,
         });
     }
     Ok(outputs)
@@ -460,7 +484,12 @@ pub fn build_web_search_followup_request(
         .unwrap_or_else(|| json!({}));
     stream_options["include_usage"] = json!(true);
     request["stream_options"] = stream_options;
-    if request.get("tool_choice").is_some() {
+    let forced_web_search_choice = request.get("tool_choice").is_some_and(|choice| {
+        choice.as_str() == Some("web_search")
+            || choice.pointer("/function/name").and_then(Value::as_str) == Some("web_search")
+            || choice.get("type").and_then(Value::as_str) == Some("web_search")
+    });
+    if forced_web_search_choice {
         request["tool_choice"] = json!("auto");
     }
     Ok(request)
@@ -485,7 +514,7 @@ pub fn format_search_results(query: &str, results: &[WebSearchResult]) -> String
 
 fn query_from_arguments(arguments: &str) -> anyhow::Result<String> {
     let parsed: Value = serde_json::from_str(arguments).context("web_search 参数不是有效 JSON")?;
-    for key in ["query", "input", "q"] {
+    for key in ["query", "input", "q", "url"] {
         if let Some(query) = parsed.get(key).and_then(Value::as_str) {
             let query = query.trim();
             if !query.is_empty() {
@@ -503,7 +532,7 @@ fn query_from_arguments(arguments: &str) -> anyhow::Result<String> {
             return Ok(query.to_string());
         }
     }
-    bail!("web_search 参数缺少 query/input/queries")
+    bail!("web_search 参数缺少 query/input/queries/url")
 }
 
 fn configured_api_key(direct: &str, env_name: &str, provider: &str) -> anyhow::Result<String> {
@@ -613,7 +642,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn settings(provider: WebSearchProvider, api_key: &str) -> WebSearchSettings {
@@ -707,6 +736,65 @@ mod tests {
         assert_eq!(body["max_results"], 2);
     }
 
+    #[tokio::test]
+    async fn web_search_calls_allow_partial_failures() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .and(body_json(json!({
+                "query": "failing query",
+                "numResults": 2,
+                "contents": { "text": true }
+            })))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "error": { "message": "provider rate limit" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .and(body_json(json!({
+                "query": "successful query",
+                "numResults": 2,
+                "contents": { "text": true }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "title": "Successful result",
+                    "url": "https://example.com/success",
+                    "text": "Successful content"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let calls = vec![
+            WebSearchToolCall {
+                call_id: "call_failed".to_string(),
+                query: "failing query".to_string(),
+            },
+            WebSearchToolCall {
+                call_id: "call_success".to_string(),
+                query: "successful query".to_string(),
+            },
+        ];
+        let outputs = execute_web_search_calls_at(
+            &settings(WebSearchProvider::Exa, "exa-key"),
+            &calls,
+            Some(&format!("{}/search", server.uri())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].call_id, "call_failed");
+        assert!(outputs[0].content.contains("Web search failed for query: failing query"));
+        assert!(outputs[0].content.contains("provider rate limit"));
+        assert_eq!(outputs[1].call_id, "call_success");
+        assert!(outputs[1].content.contains("Successful result"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
     #[test]
     fn web_search_calls_let_client_tools_pass_through() {
         let parsed = ParsedChatResponse {
@@ -765,6 +853,35 @@ mod tests {
     }
 
     #[test]
+    fn web_search_calls_accept_url_fallback() {
+        let parsed = ParsedChatResponse {
+            id: "chatcmpl-url".to_string(),
+            model: "fixture-model".to_string(),
+            message: json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_url",
+                    "type": "function",
+                    "function": {
+                        "name": "web_search",
+                        "arguments": "{\"url\":\"https://example.com/article\"}"
+                    }
+                }]
+            }),
+            finish_reason: Some("tool_calls".to_string()),
+            usage: None,
+        };
+
+        assert_eq!(
+            parsed.web_search_calls().unwrap(),
+            vec![WebSearchToolCall {
+                call_id: "call_url".to_string(),
+                query: "https://example.com/article".to_string(),
+            }]
+        );
+    }
+
+    #[test]
     fn chat_stream_parser_and_followup_request_preserve_tool_contract() {
         let stream = concat!(
             "data: {\"id\":\"chatcmpl-search\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_search\",\"function\":{\"name\":\"web_search\"}}]}}]}\n\n",
@@ -817,6 +934,55 @@ mod tests {
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call_search");
         assert_eq!(messages[2]["content"], "Web search result");
+    }
+
+    #[test]
+    fn followup_preserves_non_web_search_tool_choice() {
+        let parsed = ParsedChatResponse {
+            id: "chatcmpl-search".to_string(),
+            model: "fixture-model".to_string(),
+            message: json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_search",
+                    "type": "function",
+                    "function": {
+                        "name": "web_search",
+                        "arguments": "{\"query\":\"Codex\"}"
+                    }
+                }]
+            }),
+            finish_reason: Some("tool_calls".to_string()),
+            usage: None,
+        };
+        let outputs = vec![WebSearchToolOutput {
+            call_id: "call_search".to_string(),
+            query: "Codex".to_string(),
+            content: "Web search result".to_string(),
+        }];
+
+        for tool_choice in [
+            json!("none"),
+            json!({ "type": "function", "function": { "name": "other_tool" } }),
+        ] {
+            let followup = build_web_search_followup_request(
+                &json!({
+                    "model": "fixture-model",
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "stream": false,
+                    "tools": [
+                        { "type": "function", "function": { "name": "web_search", "parameters": { "type": "object" } } },
+                        { "type": "function", "function": { "name": "other_tool", "parameters": { "type": "object" } } }
+                    ],
+                    "tool_choice": tool_choice,
+                }),
+                &parsed,
+                &outputs,
+            )
+            .unwrap();
+            assert_eq!(followup["tool_choice"], tool_choice);
+        }
     }
 
     #[test]
