@@ -624,7 +624,6 @@ fn cooling_response(
         exec_outcome: None,
         websocket: None,
         response: None,
-        web_search_context: None,
     }
 }
 
