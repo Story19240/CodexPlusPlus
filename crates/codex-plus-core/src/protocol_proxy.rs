@@ -6809,7 +6809,6 @@ async fn open_image_request_with_relay(
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
-        web_search_context: None,
     })
 }
 
@@ -8315,7 +8314,6 @@ fn converted_chat_response(
             exec_outcome: None,
             websocket: None,
             response: None,
-            web_search_context: None,
         });
     }
 
@@ -8341,7 +8339,6 @@ fn converted_chat_response(
             exec_outcome: None,
             websocket: None,
             response: None,
-            web_search_context: None,
         })
     } else {
         Ok(UpstreamProxyResponse {
@@ -8360,7 +8357,6 @@ fn converted_chat_response(
             exec_outcome: None,
             websocket: None,
             response: None,
-            web_search_context: None,
         })
     }
 }
