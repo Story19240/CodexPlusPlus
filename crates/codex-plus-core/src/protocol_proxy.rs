@@ -11838,9 +11838,6 @@ fn build_codex_tool_context(
                 context.has_custom_tools = true;
             }
             "web_search" | "local_shell" | "computer_use" => {
-                if tool_type == "web_search" && execute_web_search {
-                    continue;
-                }
                 let name = tool
                     .get("name")
                     .and_then(Value::as_str)
