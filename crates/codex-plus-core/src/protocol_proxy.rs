@@ -1852,7 +1852,8 @@ fn web_search_execution_enabled(
     request_json: &Value,
     request_path: &str,
 ) -> bool {
-    settings.web_search.enabled
+    settings.enhancements_enabled
+        && settings.web_search.enabled
         && relay.protocol == RelayProtocol::ChatCompletions
         && request_has_native_web_search(request_json)
         && !request_has_compaction_trigger(request_json)
@@ -4227,20 +4228,6 @@ pub fn is_responses_proxy_path(path: &str) -> bool {
             | "/v1/v1/responses/compact"
             | "/codex/v1/responses/compact"
     )
-}
-
-fn web_search_execution_enabled(
-    settings: &crate::settings::BackendSettings,
-    relay: &crate::settings::RelayProfile,
-    request_json: &Value,
-    request_path: &str,
-) -> bool {
-    settings.enhancements_enabled
-        && settings.web_search.enabled
-        && relay.protocol == RelayProtocol::ChatCompletions
-        && request_has_native_web_search(request_json)
-        && !request_has_compaction_trigger(request_json)
-        && !is_responses_compact_proxy_path(request_path)
 }
 
 pub fn is_responses_compact_proxy_path(path: &str) -> bool {
@@ -19155,5 +19142,49 @@ mod callless_function_output_tests {
             .unwrap();
         assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
         assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn web_search_master_switch_takes_precedence_over_sub_switch() {
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.web_search.enabled = true;
+        let relay = crate::settings::RelayProfile {
+            protocol: RelayProtocol::ChatCompletions,
+            ..crate::settings::RelayProfile::default()
+        };
+        let request = json!({"tools": [{ "type": "web_search" }]});
+
+        settings.enhancements_enabled = false;
+        assert!(!web_search_execution_enabled(
+            &settings,
+            &relay,
+            &request,
+            "/v1/responses"
+        ));
+
+        settings.enhancements_enabled = true;
+        assert!(web_search_execution_enabled(
+            &settings,
+            &relay,
+            &request,
+            "/v1/responses"
+        ));
+
+        let compact_request = json!({
+            "tools": [{ "type": "web_search" }],
+            "input": [{ "type": "compaction_trigger" }]
+        });
+        assert!(!web_search_execution_enabled(
+            &settings,
+            &relay,
+            &compact_request,
+            "/v1/responses"
+        ));
+        assert!(!web_search_execution_enabled(
+            &settings,
+            &relay,
+            &request,
+            "/v1/responses/compact"
+        ));
     }
 }
