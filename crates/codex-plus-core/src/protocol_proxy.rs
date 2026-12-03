@@ -1813,7 +1813,8 @@ fn web_search_execution_enabled(
     request_json: &Value,
     request_path: &str,
 ) -> bool {
-    settings.web_search.enabled
+    settings.enhancements_enabled
+        && settings.web_search.enabled
         && relay.protocol == RelayProtocol::ChatCompletions
         && request_has_native_web_search(request_json)
         && !request_has_compaction_trigger(request_json)
