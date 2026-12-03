@@ -3688,7 +3688,6 @@ fn native_compaction_unsupported_result(
             exec_outcome: None,
             websocket: None,
             response: None,
-            web_search_context: None,
         })
     } else {
         Err(error)
@@ -4542,7 +4541,6 @@ async fn open_responses_proxy_request_once(
                 exec_outcome: None,
                 websocket: None,
                 response: None,
-                web_search_context: None,
             });
         }
     };
@@ -5044,7 +5042,6 @@ async fn open_responses_proxy_request_once(
                 upstream_reasoning_included: false, compaction: false, native_compaction_passthrough: false,
                 buffered_body: None, stream_prefix: Vec::new(), request_trace: Some(request_trace),
                 exec_adapted: false, exec_outcome: None, websocket, response,
-                web_search_context: None,
             });
         }
         let mut key = None;
@@ -5365,7 +5362,6 @@ async fn open_responses_proxy_request_once(
                 buffered_body: Some(body), exec_adapted: false, exec_outcome: None, websocket: None, response: None,
                 stream_prefix: Vec::new(),
                 request_trace: None,
-                web_search_context: None,
             });
         }
         if probe_native_compaction {
@@ -5411,7 +5407,6 @@ async fn open_responses_proxy_request_once(
                     exec_outcome: None,
                     websocket: None,
                     response: None,
-                    web_search_context: None,
                 });
             }
             if success && stream_response {
@@ -5439,7 +5434,6 @@ async fn open_responses_proxy_request_once(
                             exec_outcome: None,
                             websocket: None,
                             response: None,
-                            web_search_context: None,
                         });
                     }
                     None => {
@@ -5462,7 +5456,6 @@ async fn open_responses_proxy_request_once(
                             exec_outcome: None,
                             websocket: None,
                             response: None,
-                            web_search_context: None,
                         });
                     }
                     Some(_) => {}
@@ -5493,7 +5486,6 @@ async fn open_responses_proxy_request_once(
                         exec_outcome: None,
                         websocket: None,
                         response: None,
-                        web_search_context: None,
                     });
                 }
                 if let Some(sse) = render_native_compaction_as_sse(&probed) {
@@ -5513,7 +5505,6 @@ async fn open_responses_proxy_request_once(
                         exec_outcome: None,
                         websocket: None,
                         response: None,
-                        web_search_context: None,
                     });
                 }
             }
@@ -5540,7 +5531,6 @@ async fn open_responses_proxy_request_once(
                     exec_outcome: None,
                     websocket: None,
                     response: None,
-                    web_search_context: None,
                 });
             }
 
@@ -5881,7 +5871,6 @@ async fn open_responses_proxy_request_once(
                         exec_outcome: None,
                         websocket: None,
                         response: None,
-                        web_search_context: None,
                     });
                 }
                 BufferedResponsesStream::Overflow {
@@ -6907,7 +6896,6 @@ async fn open_official_image_proxy_request(
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
-        web_search_context: None,
     })
 }
 
@@ -7069,7 +7057,6 @@ pub async fn open_chat_completions_proxy_request(
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
-        web_search_context: None,
     })
 }
 
@@ -8491,7 +8478,6 @@ fn web_search_failure_response(
         exec_outcome: None,
         websocket: None,
         response: None,
-        web_search_context: None,
     }
 }
 
