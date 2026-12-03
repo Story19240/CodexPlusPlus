@@ -12668,7 +12668,10 @@ fn chat_tool_projection(body: &Value, execute_web_search: bool) -> ChatToolProje
         .flatten()
     {
         match tool.get("type").and_then(Value::as_str) {
-            Some("web_search" | "web_search_preview") if execute_web_search => {}
+            Some("web_search" | "web_search_preview") if execute_web_search => {
+                projected.push(tool.clone())
+            }
+            Some("web_search" | "web_search_preview") => {}
             Some("namespace") => merge_namespace_definition(&mut namespaces, tool),
             _ => projected.push(tool.clone()),
         }
@@ -12683,10 +12686,12 @@ fn chat_tool_projection(body: &Value, execute_web_search: bool) -> ChatToolProje
         .into_iter()
         .flatten()
     {
-        if matches!(
-            tool.get("type").and_then(Value::as_str),
-            Some("web_search" | "web_search_preview")
-        ) {
+        if !execute_web_search
+            && matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("web_search" | "web_search_preview")
+            )
+        {
             let name = tool
                 .get("name")
                 .and_then(Value::as_str)
