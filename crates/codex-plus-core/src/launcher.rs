@@ -12099,7 +12099,7 @@ mod proxy_stream_tests {
         let forwarded = tokio::spawn(async move {
             forward_buffered_protocol_proxy_stream(
                 &mut writer,
-                &b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
                 UpstreamWireApi::Responses,
                 None,
                 None,
