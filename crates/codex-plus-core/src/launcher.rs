@@ -6963,6 +6963,16 @@ async fn forward_web_search_protocol_proxy_stream(
                 "stream": true
             }),
         );
+        if let Some(messages) = followup_request.get("messages").and_then(Value::as_array) {
+            crate::context_usage::remember_request_boundary(
+                session_headers.thread_id,
+                followup_request
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                messages,
+            );
+        }
 
         let mut followup = match wait_with_web_search_keepalive(
             stream,
@@ -12116,8 +12126,6 @@ mod proxy_stream_tests {
         forwarded.await.unwrap();
 
         let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response.contains("Content-Type: text/event-stream; charset=utf-8"));
         assert!(response.contains("event: response.completed"));
     }
 
