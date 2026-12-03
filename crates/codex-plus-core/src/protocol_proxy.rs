@@ -3999,8 +3999,9 @@ impl ChatSseToResponsesConverter {
     /// 因此第一轮不能立即发送 response.completed。
     pub(crate) fn with_web_search_orchestration(original_request: &Value) -> Self {
         Self {
+            state: ChatSseState::with_request_and_web_search(original_request, true),
             defer_completion: true,
-            ..Self::with_request(original_request)
+            ..Self::default()
         }
     }
 
@@ -9385,7 +9386,14 @@ impl Default for ChatSseState {
 
 impl ChatSseState {
     fn with_request(original_request: &Value) -> Self {
-        let tool_context = chat_tool_projection(original_request, false).context;
+        Self::with_request_and_web_search(original_request, false)
+    }
+
+    fn with_request_and_web_search(
+        original_request: &Value,
+        execute_web_search: bool,
+    ) -> Self {
+        let tool_context = chat_tool_projection(original_request, execute_web_search).context;
         Self {
             tool_context,
             original_request: Some(original_request.clone()),
