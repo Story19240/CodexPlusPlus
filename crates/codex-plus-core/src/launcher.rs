@@ -3762,19 +3762,23 @@ fn log_web_search_turn_usage(
     );
 }
 
-async fn complete_web_search_with_results(
+async fn fail_web_search_with_results(
     stream: &mut tokio::net::TcpStream,
     converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
     accumulated_search_outputs: &[crate::web_search::WebSearchToolOutput],
+    message: String,
 ) -> anyhow::Result<()> {
-    // 没有任何已完成结果时（例如第一轮 provider 就失败）不回填空摘要，
-    // 只保留已流式内容并正常收尾。
+    // 没有任何已完成结果时（例如第一轮 provider 就失败）不回填空摘要。
+    // 总结请求失败不能伪装成 completed，否则客户端只会停在前置说明。
     if !accumulated_search_outputs.is_empty() {
         let search_results = converter.push_web_search_results(accumulated_search_outputs);
         stream.write_all(&search_results).await?;
     }
-    let completed = converter.finish();
-    stream.write_all(&completed).await?;
+    let failed = converter.fail(
+        message,
+        Some("web_search_summary_unavailable".to_string()),
+    );
+    stream.write_all(&failed).await?;
     Ok(())
 }
 
@@ -3815,8 +3819,8 @@ fn failed_web_search_outputs(
 /// 在降级之后再发一次**去掉 web_search 工具**的收尾请求，让模型把
 /// 「出了什么事 + 基于已有信息能答什么」讲清楚。
 ///
-/// 收尾请求本身失败时仍退回 `complete_web_search_with_results`，
-/// 保证最差情況不比改造前更糟（不断流、不 failed）。
+/// 收尾请求本身失败时保留已取得的搜索摘要，并显式返回 response.failed，
+/// 避免模型没有生成最终回答却被客户端当成正常完成。
 async fn finish_web_search_with_model_summary(
     stream: &mut tokio::net::TcpStream,
     converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
@@ -3850,8 +3854,13 @@ async fn finish_web_search_with_model_summary(
                         "message": error.to_string()
                     }),
                 );
-                return complete_web_search_with_results(stream, converter, client_search_outputs)
-                    .await;
+                return fail_web_search_with_results(
+                    stream,
+                    converter,
+                    client_search_outputs,
+                    format!("Web 搜索后的模型总结请求构造失败：{error}，请重试。"),
+                )
+                .await;
             }
         };
     if let Some(messages) = summary_request.get("messages").and_then(Value::as_array) {
@@ -3899,8 +3908,13 @@ async fn finish_web_search_with_model_summary(
                     "message": error.to_string()
                 }),
             );
-            return complete_web_search_with_results(stream, converter, client_search_outputs)
-                .await;
+            return fail_web_search_with_results(
+                stream,
+                converter,
+                client_search_outputs,
+                format!("Web 搜索已完成，但模型总结请求发送失败：{error}，请重试。"),
+            )
+            .await;
         }
         Err(error) => return Err(error),
     };
@@ -3924,8 +3938,13 @@ async fn finish_web_search_with_model_summary(
                         "message": error.to_string()
                     }),
                 );
-                return complete_web_search_with_results(stream, converter, client_search_outputs)
-                    .await;
+                return fail_web_search_with_results(
+                    stream,
+                    converter,
+                    client_search_outputs,
+                    format!("Web 搜索已完成，但读取上游错误响应失败：{error}，请重试。"),
+                )
+                .await;
             }
         };
         let upstream_message = crate::protocol_proxy::upstream_error_message(
@@ -3943,10 +3962,18 @@ async fn finish_web_search_with_model_summary(
                 "message": upstream_message
             }),
         );
-        return complete_web_search_with_results(stream, converter, client_search_outputs).await;
+        return fail_web_search_with_results(
+            stream,
+            converter,
+            client_search_outputs,
+            format!(
+                "Web 搜索已完成，但模型总结请求返回 HTTP {status_code}：{upstream_message}，请重试。"
+            ),
+        )
+        .await;
     }
 
-    // 总结响应先完整解析再下发，避免已经发出失败事件后无法退回旧降级。
+    // 总结响应先完整解析再下发，避免转发部分内容后才发现总结无效。
     let mut response = summary.take_response()?;
     let body = match crate::protocol_proxy::read_limited_upstream_body(
         &mut response,
@@ -3965,8 +3992,13 @@ async fn finish_web_search_with_model_summary(
                     "message": error.to_string()
                 }),
             );
-            return complete_web_search_with_results(stream, converter, client_search_outputs)
-                .await;
+            return fail_web_search_with_results(
+                stream,
+                converter,
+                client_search_outputs,
+                format!("Web 搜索已完成，但模型总结响应读取失败：{error}，请重试。"),
+            )
+            .await;
         }
     };
     let summary_parsed = match crate::web_search::parse_chat_response(&body, &summary.content_type)
@@ -3982,8 +4014,13 @@ async fn finish_web_search_with_model_summary(
                     "message": error.to_string()
                 }),
             );
-            return complete_web_search_with_results(stream, converter, client_search_outputs)
-                .await;
+            return fail_web_search_with_results(
+                stream,
+                converter,
+                client_search_outputs,
+                format!("Web 搜索已完成，但模型总结响应解析失败：{error}，请重试。"),
+            )
+            .await;
         }
     };
     let (summary_search_calls, summary_has_client_tool) =
@@ -3999,8 +4036,13 @@ async fn finish_web_search_with_model_summary(
                         "message": error.to_string()
                     }),
                 );
-                return complete_web_search_with_results(stream, converter, client_search_outputs)
-                    .await;
+                return fail_web_search_with_results(
+                    stream,
+                    converter,
+                    client_search_outputs,
+                    format!("Web 搜索已完成，但模型总结中的工具调用无效：{error}，请重试。"),
+                )
+                .await;
             }
         };
     let has_summary_text = summary_parsed
@@ -4019,7 +4061,13 @@ async fn finish_web_search_with_model_summary(
                 "searchCallCount": summary_search_calls.len()
             }),
         );
-        return complete_web_search_with_results(stream, converter, client_search_outputs).await;
+        return fail_web_search_with_results(
+            stream,
+            converter,
+            client_search_outputs,
+            "Web 搜索已完成，但模型总结响应不完整或仍要求搜索，请重试。".to_string(),
+        )
+        .await;
     }
     if !has_summary_text && !summary_has_client_tool {
         let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -4030,7 +4078,13 @@ async fn finish_web_search_with_model_summary(
                 "maxRounds": max_rounds
             }),
         );
-        return complete_web_search_with_results(stream, converter, client_search_outputs).await;
+        return fail_web_search_with_results(
+            stream,
+            converter,
+            client_search_outputs,
+            "Web 搜索已完成，但模型返回了空总结，请重试。".to_string(),
+        )
+        .await;
     }
 
     if !client_search_outputs.is_empty() {
@@ -9027,7 +9081,7 @@ mod proxy_stream_tests {
     }
 
     #[tokio::test]
-    async fn web_search_followup_error_returns_completed_search_results() {
+    async fn web_search_followup_and_summary_failure_returns_failed_search_results() {
         use crate::settings::{
             BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
         };
@@ -9066,8 +9120,8 @@ mod proxy_stream_tests {
         let followup_model_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
-                "error": { "message": "upstream unavailable" }
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": { "message": "router queue wait limit reached" }
             })))
             .mount(&followup_model_server)
             .await;
@@ -9167,10 +9221,13 @@ mod proxy_stream_tests {
             !response.contains("Codex content"),
             "history injection must use the compact summary instead of full result content"
         );
-        assert!(response.contains("event: response.completed"));
-        assert!(!response.contains("event: response.failed"));
-        // 第一次 followup 500 后，会再发一次无 web_search 工具的总结请求；
-        // 总结请求也失败时，才退回旧的搜索摘要回填。
+        assert!(!response.contains("event: response.completed"));
+        assert!(response.contains("event: response.failed"));
+        assert!(response.contains("web_search_summary_unavailable"));
+        assert!(response.contains("HTTP 503"));
+        assert!(response.contains("router queue wait limit reached"));
+        // 第一次 followup 503 后，会再发一次无 web_search 工具的总结请求；
+        // 总结请求也失败时，保留搜索摘要，但必须显式返回 response.failed。
         assert_eq!(
             followup_model_server
                 .received_requests()
