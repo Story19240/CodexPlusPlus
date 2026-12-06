@@ -1,0 +1,256 @@
+# Web Search 加固报告
+
+日期：2026-12-06
+
+工作分支：`codex/websearch-hardening-20261206`
+
+基线：`origin/codex/websearch-summary-fail-20261206`
+
+基线 tip：`180588022d64e31bfe56453185547fc35c149031`（短 SHA `18058802`），开工前已核对与远端分支一致。
+
+代码提交：`22f2ab0a fix(web-search): retry transient followups and mark summary fallbacks`
+
+文档提交：本报告与 `pr-body-websearch-hardening.md` 单独提交，不包含代码改动。
+
+## 结论
+
+三项加固均已实现：
+
+1. followup 的瞬时发送失败或 HTTP 429/5xx 先等待 5 秒，再用同一请求体原样重试一次；重试仍失败才进入无工具总结请求及显式失败回退。
+2. 仅当 followup 最终失败、随后由模型总结成功并正常结束时，在最终 `response.completed` 的 response metadata 中标记 `answer_source: "summary_fallback"`，答案正文不变。
+3. 其他 HTTP 4xx 不重试、不发总结，保留已有 `_web_search_results` 摘要并直接发送 `response.failed`，错误正文包含 HTTP 状态码和最多 1024 字符的上游错误摘要。
+
+本轮没有改变搜索 provider、单轮结果数量、轮次上限或设置语义，没有新增请求头，也没有输出凭据、请求头或完整上游请求体。实际代码范围仅为 Web Search 编排实现及直接相关的 Responses converter，共两个 Rust 文件。
+
+## 任务一：瞬时失败重试一次
+
+### 行为
+
+followup 请求的失败分类如下：
+
+- 瞬时：HTTP 429、HTTP 500-599、网络发送失败、等待响应头超时。
+- 永久：除 429 外的 HTTP 4xx。
+- HTTP 3xx 不归入重试或快速失败，仍由后续响应路径处理。
+
+瞬时失败固定等待 5 秒，只重试一次。复用同一份 JSON 请求体，不消耗 `webSearch.maxRounds` 轮次；重试请求仍保留 `web_search` 工具。等待期间沿用 Web Search 的 SSE keepalive。
+
+重试取得 2xx 响应后重新进入正常流式编排：模型再次请求搜索则进入下一轮，模型给出答案则正常结束。诊断中的 `succeeded` 表示重试取得 2xx 响应头。流内仍可能报告 `response.failed`，例如已输出部分内容但缺少 `[DONE]` 时，当前路径会保留已有内容并发送 `response.failed`；不会再叠加总结请求。
+
+重试仍失败时，按重试结果决定后继路径：
+
+- 仍为瞬时错误：进入现有总结回退。
+- 重试后变为永久错误：采用永久错误分类，跳过总结并快速失败。
+- 总结请求不重试。
+
+### 实现
+
+`crates/codex-plus-core/src/launcher.rs`：
+
+- `WebSearchFollowupFailureClass`、`WebSearchFollowupFailure`：保存失败分类、错误类型、状态码、有界摘要和重试状态。
+- `classify_web_search_followup_send_error`：将发送失败归为 `network`，等待响应头超时归为 `header_timeout`，均为瞬时错误。
+- `classify_web_search_followup_response`：按状态码区分瞬时与永久错误。
+- `send_web_search_followup_without_extra_retry`：单次发送并读取响应头。
+- `send_web_search_followup_with_transient_retry`：记录决策，固定等待，原样重试一次，记录结果，并在重试报错时继承新的错误分类。
+- `web_search_transient_retry_delay`：生产固定 5 秒；测试使用线程本地 guard 归零等待，不改变生产语义。
+- `bounded_web_search_followup_error_message`：诊断用上游摘要最多保留 1024 个字符。
+- `forward_web_search_protocol_proxy_stream`：接入重试函数，并依据最终失败分类进入总结回退或永久错误快速失败。
+
+`crates/codex-plus-core/src/protocol_proxy.rs`：
+
+- `send_web_search_followup_request`：独立的流式 followup 发送入口，单次调用只发送一次请求；重试调度由 launcher 负责，避免与既有通用代理自动重试叠加。
+
+### 新诊断事件
+
+`web_search.followup_retry_decision`
+
+- `stage`：`"followup"`
+- `searchRound`：当前搜索轮次
+- `attempt`：`1`，首次 followup 请求
+- `statusCode`：HTTP 状态码，网络错误时为 `null`
+- `errorKind`：`"http_status"`、`"network"` 或 `"header_timeout"`
+- `errorClass`：`"transient"` 或 `"permanent"`
+- `retry`：是否准备重试
+- `delaySeconds`：重试等待 5 秒；不重试时为 `0`
+- `message`：最多 1024 字符的上游错误摘要
+
+`web_search.followup_retry_result`
+
+- `stage`：`"followup"`
+- `searchRound`：当前搜索轮次
+- `attempt`：`1`，刚完成的是首次 followup 请求的重试
+- `statusCode`：重试得到的 HTTP 状态码，网络错误时为 `null`
+- `errorKind`：重试失败时的错误类型，成功时为 `null`
+- `errorClass`：重试失败时的分类，成功时为 `null`
+- `succeeded`：重试是否取得 2xx 响应；不表示整条 SSE 已消费成功
+
+诊断只记录以上结构化字段和现有 `upstream_error_message` 风格的有界摘要，不输出认证信息、完整请求头或完整请求体。
+
+## 任务二：总结回退答案可识别
+
+### 最终标记
+
+在最终正常完成事件的 response 对象上附加：
+
+```json
+{
+  "response": {
+    "metadata": {
+      "codex_plus_web_search": {
+        "answer_source": "summary_fallback"
+      }
+    }
+  }
+}
+```
+
+- 顶层事件：`response.completed`
+- 对象路径：`response.completed.response.metadata.codex_plus_web_search.answer_source`
+- 字段值：`"summary_fallback"`
+- 仅在 `WebSearchFollowupNotice::UpstreamFailed` 后总结成功且正常结束时设置。
+- 正常 followup 答案、provider 降级后的模型解释、轮次上限收尾、总结失败后 `response.failed` 均不设置。
+- 标记不修改答案正文，不认识的客户端会忽略此 metadata 扩展。
+
+标记与原始请求 metadata 合并；普通对象会保留原有键。若原始 metadata 不是对象，则转换为：
+
+```json
+{
+  "metadata": {
+    "codexPlusOriginalMetadata": "<原始 metadata>",
+    "codexPlus": {
+      "codex_plus_web_search": {
+        "answer_source": "summary_fallback"
+      }
+    }
+  }
+}
+```
+
+### 实现
+
+`crates/codex-plus-core/src/launcher.rs`：
+
+- `mark_web_search_summary_fallback`：设置最终 response metadata，并记录回退答案诊断事件。
+- `finish_web_search_with_model_summary`：仅在最终 followup 失败触发总结且总结有效后调用上述函数。
+
+`crates/codex-plus-core/src/protocol_proxy.rs`：
+
+- `ChatSseState.response_metadata`：暂存附加到最终 completed response 的 metadata。
+- `ChatSseToResponsesConverter::set_final_response_metadata`：供 Web Search 编排设置标记。
+- `append_response_metadata`：合并原 metadata 与附加 metadata，处理原值为非对象的边界。
+- `ChatSseState::finalize_into`：在 `response.completed` 的 response 上附加 metadata。
+- `ChatSseToResponsesConverter::push_bytes`：已经失败后不再继续接受 Upstream 文本，避免失败流继续追加正文。
+
+### 新诊断事件
+
+`web_search.summary_fallback_answer`
+
+- `stage`：`"summary"`
+- `searchRound`：触发总结回退的搜索轮次
+- `answerSource`：`"summary_fallback"`
+
+## 任务三：永久错误快速失败
+
+### 行为
+
+followup 返回 HTTP 4xx 且不是 429 时：
+
+- 不等待重试。
+- 不发送模型总结请求。
+- 保留当前轮及此前已经完成的 `_web_search_results` 摘要。
+- 发送 `response.failed`，错误类型仍为 `web_search_summary_unavailable`。
+- 错误正文包含 `HTTP <status>` 和有界的上游错误摘要，并注明“已按永久错误跳过模型总结请求”。
+- 若首次为瞬时错误、重试才变为永久错误，正文注明“重试后仍为永久错误”，并按永久错误退出。
+
+无已完成搜索结果时沿用现有行为，回填失败搜索项后再失败；有已完成结果时保留已有摘要。总结失败出口的类型与载荷语义没有扩大改动范围。
+
+### 实现
+
+`crates/codex-plus-core/src/launcher.rs`：
+
+- `fail_web_search_after_permanent_followup_error`：选择可回填的搜索结果并统一进入显式失败出口。
+- `fail_web_search_with_results`：先保留搜索摘要，再调用 converter 的 `fail`。
+- `forward_web_search_protocol_proxy_stream`：识别永久分类，记录事件，构造带状态码和跳过总结说明的错误正文。
+
+### 新诊断事件
+
+`web_search.followup_fast_fail`
+
+- `stage`：`"followup"`
+- `searchRound`：当前搜索轮次
+- `statusCode`：永久错误状态码
+- `errorKind`：通常为 `"http_status"`
+- `message`：最多 1024 字符的上游错误摘要
+- `summarySkipped`：`"permanent_error"`
+
+## 测试清单
+
+以下用例已加入代码，但按本单约束未在本机执行。
+
+### `crates/codex-plus-core/src/launcher.rs` 的 `proxy_stream_tests`
+
+| 用例 | 断言要点 |
+| --- | --- |
+| `web_search_transient_followup_retry_can_continue_searching` | 首次 503 后原样重试，重试 200 再请求搜索；共 3 次 followup 请求，首次和重试 body 相同，重试保留 `web_search` 工具；只执行一次 Exa 搜索；最终一个 `response.completed`、无 failed、无 fallback 标记；决策与结果诊断含轮次、503、`transient`、5 秒、重试成功和 200。 |
+| `web_search_followup_and_summary_failure_returns_failed_search_results` | 503、重试 503、总结 503；总请求 3，前两次 body 相同；最终无 completed，为 `response.failed` / `web_search_summary_unavailable`；保留紧凑搜索摘要，错误含 `HTTP 503` 与 `router queue wait limit reached`；第三次总结无 tools，并带上游传输失败提示。 |
+| `web_search_permanent_followup_failure_skips_summary` | 400 只请求 1 次；最终 failed、含 `HTTP 400`、上游错误摘要及“跳过模型总结请求”；搜索摘要保留；诊断记录 `permanent`、不重试，`summarySkipped: "permanent_error"`。 |
+| `web_search_retry_incomplete_stream_fails_without_summary` | 503 后重试返回 HTTP 200 但缺 `[DONE]`；只请求 2 次，不再发总结；最终 `stream_incomplete` failed，无 fallback 标记。 |
+| 既有 provider 失败、轮次上限、多轮搜索、混合客户端工具、搜索后返回客户端工具等用例 | 保留原有最终事件、错误类型与请求编排断言；轮次上限增加“无 summary fallback 标记”断言。 |
+
+### `crates/codex-plus-core/src/protocol_proxy.rs` 的 `response_compatibility_tests`
+
+| 用例 | 断言要点 |
+| --- | --- |
+| `final_response_metadata_merges_without_changing_answer_text` | 保留客户端 metadata，附加 `codex_plus_web_search.answer_source=summary_fallback`，答案正文仍为原文本。 |
+
+测试通过 `WebSearchTestRetryDelayGuard::disable()` 将等待归零，避免每次重试测试实际睡 5 秒；生产常量仍为 5 秒。
+
+本轮代码提交将原 `web_search_followup_error_asks_model_for_summary` 用例改为 `web_search_transient_followup_retry_can_continue_searching` 的“503 → 重试 200 → 继续搜索”路径，并把原双失败用例扩展为重试仍失败再到总结失败。原“首次 503、第二次总结成功”的单个测试函数不再独立存在；任务二的 fallback 标记已由 converter 单测保证，但总结回退的整条流式路径没有专门的成功断言。这是测试覆盖缺口，项目主本地验证后应补测或补回该路径。
+
+## 静态检查
+
+本机已执行：
+
+- `git diff --check`：通过。
+- 冲突标记、`todo!`、`unimplemented!` 残留扫描：未发现新增残留。
+- 两份改动 Rust 源文件的 AST 解析：`launcher.rs`、`protocol_proxy.rs` 均解析成功。
+- 两份改动 Rust 源文件的临时 `rustfmt --emit stdout`：成功产出格式化内容，未改动工作区。
+- 本轮没有 JS/TS 代码改动，因此没有对应的 JS/TS 语法检查项。
+
+说明：仓库存量文件不是全仓 `rustfmt --check` clean 状态，本次没有把全文件 rustfmt 检查通过作为结论。
+
+## 本机未执行的验证
+
+遵守本单和机器分工，本机未运行 cargo 构建或测试，也未启动本地应用。构建、本地测试与真机/桌面复测应在项目主的本地电脑执行。
+
+推荐本地执行（先跑本轮直接相关用例）：
+
+```sh
+cargo test -p codex-plus-core --lib web_search_transient_followup_retry_can_continue_searching -- --exact
+cargo test -p codex-plus-core --lib web_search_followup_and_summary_failure_returns_failed_search_results -- --exact
+cargo test -p codex-plus-core --lib web_search_permanent_followup_failure_skips_summary -- --exact
+cargo test -p codex-plus-core --lib web_search_retry_incomplete_stream_fails_without_summary -- --exact
+cargo test -p codex-plus-core --lib final_response_metadata_merges_without_changing_answer_text -- --exact
+cargo test -p codex-plus-core --lib web_search_round_limit_degrades_to_completed_response -- --exact
+```
+
+再跑完整 core 测试与前端设置测试：
+
+```sh
+cargo test -p codex-plus-core
+node --test apps/codex-plus-manager/src/web-search-settings.test.ts
+```
+
+最后构建管理器并启动固定本地实例：
+
+```sh
+cargo build --release -p codex-plus-manager
+node scripts/relaunch-local.mjs
+```
+
+最后一条会重新构建前端与管理器并启动固定 bundle，供项目主实际复测。
+
+## PR 材料
+
+上游 PR 标题与正文草案：`pr-body-websearch-hardening-20261206.md`。
+
+本单未创建 PR，也未调用 `gh pr create`。PR 计划在项目主本地验证通过后另行创建；文档提交与代码提交独立，便于向上游提 PR 时只摘取代码改动。
