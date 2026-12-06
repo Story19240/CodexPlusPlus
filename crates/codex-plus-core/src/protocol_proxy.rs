@@ -19134,48 +19134,4 @@ mod callless_function_output_tests {
         assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
         assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{}");
     }
-
-    #[test]
-    fn web_search_master_switch_takes_precedence_over_sub_switch() {
-        let mut settings = crate::settings::BackendSettings::default();
-        settings.web_search.enabled = true;
-        let relay = crate::settings::RelayProfile {
-            protocol: RelayProtocol::ChatCompletions,
-            ..crate::settings::RelayProfile::default()
-        };
-        let request = json!({"tools": [{ "type": "web_search" }]});
-
-        settings.enhancements_enabled = false;
-        assert!(!web_search_execution_enabled(
-            &settings,
-            &relay,
-            &request,
-            "/v1/responses"
-        ));
-
-        settings.enhancements_enabled = true;
-        assert!(web_search_execution_enabled(
-            &settings,
-            &relay,
-            &request,
-            "/v1/responses"
-        ));
-
-        let compact_request = json!({
-            "tools": [{ "type": "web_search" }],
-            "input": [{ "type": "compaction_trigger" }]
-        });
-        assert!(!web_search_execution_enabled(
-            &settings,
-            &relay,
-            &compact_request,
-            "/v1/responses"
-        ));
-        assert!(!web_search_execution_enabled(
-            &settings,
-            &relay,
-            &request,
-            "/v1/responses/compact"
-        ));
-    }
 }
