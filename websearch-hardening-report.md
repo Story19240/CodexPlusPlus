@@ -14,7 +14,7 @@
 
 文档提交：`71eea14f docs(web-search): add hardening report and upstream PR draft`，仅新增本报告与 `pr-body-websearch-hardening-20261206.md`，不包含代码改动。
 
-文档修订提交：`b3620ad1 docs(web-search): record summary fallback regression coverage`，只更新上述两份文档。
+文档修订提交：`b3620ad1 docs(web-search): record summary fallback regression coverage` 与 `804a4527 docs(web-search): record hardening document revision`，只更新上述两份文档。
 
 ## 结论
 
