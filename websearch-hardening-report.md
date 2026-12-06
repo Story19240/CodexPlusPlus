@@ -12,7 +12,9 @@
 
 测试提交：`e8453458 test(web-search): cover marked summary fallback completion`
 
-文档提交：`71eea14f docs(web-search): add hardening report and upstream PR draft`，仅新增本报告与 `pr-body-websearch-hardening-20261206.md`，不包含代码改动；后续文档修订仍单独提交。
+文档提交：`71eea14f docs(web-search): add hardening report and upstream PR draft`，仅新增本报告与 `pr-body-websearch-hardening-20261206.md`，不包含代码改动。
+
+文档修订提交：`b3620ad1 docs(web-search): record summary fallback regression coverage`，只更新上述两份文档。
 
 ## 结论
 
