@@ -1804,19 +1804,7 @@ pub fn responses_to_chat_completions_with_options(
     body: Value,
     standard: bool,
 ) -> anyhow::Result<Value> {
-    let execute_web_search = SettingsStore::default()
-        .load()
-        .unwrap_or_default()
-        .web_search
-        .enabled;
-    responses_to_chat_completions_with_context(
-        body,
-        standard,
-        false,
-        false,
-        false,
-        execute_web_search,
-    )
+    responses_to_chat_completions_with_context(body, standard, false, false, false, false)
 }
 
 /// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
