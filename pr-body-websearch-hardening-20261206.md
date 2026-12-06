@@ -117,6 +117,7 @@ response.completed.response.metadata.codex_plus_web_search.answer_source
 **对应测试**
 
 - `web_search_transient_followup_retry_can_continue_searching`（正常答案不得带标记）
+- `web_search_summary_fallback_marks_completed_answer`（503 → 重试 503 → 总结成功，completed 带标记）
 - `web_search_round_limit_degrades_to_completed_response`（轮次上限收尾不得带标记）
 - `final_response_metadata_merges_without_changing_answer_text`
 
@@ -148,7 +149,7 @@ HTTP 4xx（429 除外）通常不会是数秒内自行恢复的队列问题。�
 本轮改动保持以下既有链路的事件和错误类型断言：
 
 - followup 与总结都失败时仍为 `response.failed` / `web_search_summary_unavailable`
-- 首次 followup 失败、总结成功的既有回退逻辑由 converter metadata 单测覆盖完成标记，完整流式路径列为待补测
+- 首次 followup 失败、重试仍失败、总结成功时仍为 `response.completed`，完整流式路径带 `summary_fallback` 标记
 - provider 失败后模型解释仍为 `response.completed`
 - 轮次上限收尾仍为 `response.completed`
 - 多轮搜索、单轮多个搜索、混合客户端工具与搜索后返回客户端工具
@@ -164,12 +165,13 @@ HTTP 4xx（429 除外）通常不会是数秒内自行恢复的队列问题。�
 
 本地验证结果待项目主执行后补全。
 
-代码审阅发现：原 `web_search_followup_error_asks_model_for_summary` 用例在本轮被改造成“503 → 重试 200 → 继续搜索”用例，并把双失败用例扩展为覆盖重试后的总结失败；因此“首次 503、重试仍失败、总结成功且带 fallback 标记”的完整流式路径缺少专门测试。converter 单测覆盖了标记合并，但不能替代整条编排路径。该缺口必须在本地验证阶段补测或补回，不能以编造的测试结果代替。
+`web_search_summary_fallback_marks_completed_answer` 覆盖“首次 503、重试仍失败、总结成功且带 fallback 标记”的完整流式路径；`final_response_metadata_merges_without_changing_answer_text` 继续覆盖 metadata 合并和答案正文不变。以下结果均需由项目主在本地实际执行后填写，本单未编造测试通过数据。
 
 建议先在项目主本地执行：
 
 ```sh
 cargo test -p codex-plus-core --lib web_search_transient_followup_retry_can_continue_searching -- --exact
+cargo test -p codex-plus-core --lib web_search_summary_fallback_marks_completed_answer -- --exact
 cargo test -p codex-plus-core --lib web_search_followup_and_summary_failure_returns_failed_search_results -- --exact
 cargo test -p codex-plus-core --lib web_search_permanent_followup_failure_skips_summary -- --exact
 cargo test -p codex-plus-core --lib web_search_retry_incomplete_stream_fails_without_summary -- --exact

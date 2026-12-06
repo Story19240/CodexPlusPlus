@@ -10,7 +10,9 @@
 
 代码提交：`22f2ab0a fix(web-search): retry transient followups and mark summary fallbacks`
 
-文档提交：本报告与 `pr-body-websearch-hardening.md` 单独提交，不包含代码改动。
+测试提交：`e8453458 test(web-search): cover marked summary fallback completion`
+
+文档提交：`71eea14f docs(web-search): add hardening report and upstream PR draft`，仅新增本报告与 `pr-body-websearch-hardening-20261206.md`，不包含代码改动；后续文档修订仍单独提交。
 
 ## 结论
 
@@ -191,6 +193,7 @@ followup 返回 HTTP 4xx 且不是 429 时：
 | 用例 | 断言要点 |
 | --- | --- |
 | `web_search_transient_followup_retry_can_continue_searching` | 首次 503 后原样重试，重试 200 再请求搜索；共 3 次 followup 请求，首次和重试 body 相同，重试保留 `web_search` 工具；只执行一次 Exa 搜索；最终一个 `response.completed`、无 failed、无 fallback 标记；决策与结果诊断含轮次、503、`transient`、5 秒、重试成功和 200。 |
+| `web_search_summary_fallback_marks_completed_answer` | 503、重试 503、总结 200；总请求 3，前两次 body 相同；第三次总结无 tools；只执行一次 Exa 搜索；最终一个 `response.completed`、无 failed；答案正文为 `fallback answer`；completed 的 response metadata 带 `answer_source="summary_fallback"`；重试结果诊断含 503 且 `succeeded=false`，并有 `web_search.summary_fallback_answer` 诊断。 |
 | `web_search_followup_and_summary_failure_returns_failed_search_results` | 503、重试 503、总结 503；总请求 3，前两次 body 相同；最终无 completed，为 `response.failed` / `web_search_summary_unavailable`；保留紧凑搜索摘要，错误含 `HTTP 503` 与 `router queue wait limit reached`；第三次总结无 tools，并带上游传输失败提示。 |
 | `web_search_permanent_followup_failure_skips_summary` | 400 只请求 1 次；最终 failed、含 `HTTP 400`、上游错误摘要及“跳过模型总结请求”；搜索摘要保留；诊断记录 `permanent`、不重试，`summarySkipped: "permanent_error"`。 |
 | `web_search_retry_incomplete_stream_fails_without_summary` | 503 后重试返回 HTTP 200 但缺 `[DONE]`；只请求 2 次，不再发总结；最终 `stream_incomplete` failed，无 fallback 标记。 |
@@ -204,7 +207,9 @@ followup 返回 HTTP 4xx 且不是 429 时：
 
 测试通过 `WebSearchTestRetryDelayGuard::disable()` 将等待归零，避免每次重试测试实际睡 5 秒；生产常量仍为 5 秒。
 
-本轮代码提交将原 `web_search_followup_error_asks_model_for_summary` 用例改为 `web_search_transient_followup_retry_can_continue_searching` 的“503 → 重试 200 → 继续搜索”路径，并把原双失败用例扩展为重试仍失败再到总结失败。原“首次 503、第二次总结成功”的单个测试函数不再独立存在；任务二的 fallback 标记已由 converter 单测保证，但总结回退的整条流式路径没有专门的成功断言。这是测试覆盖缺口，项目主本地验证后应补测或补回该路径。
+本轮代码提交将原 `web_search_followup_error_asks_model_for_summary` 用例改为 `web_search_transient_followup_retry_can_continue_searching` 的“503 → 重试 200 → 继续搜索”路径，并把原双失败用例扩展为重试仍失败再到总结失败。原“首次 503、第二次总结成功”的场景由独立测试提交新增的 `web_search_summary_fallback_marks_completed_answer` 补回，覆盖完整的“503 → 重试 503 → 总结成功 → completed 带标记”流式编排；converter 单测继续覆盖 metadata 合并和正文不变。
+
+任务单要求的最低四个流式用例现已全部有对应测试：重试成功继续搜索、总结成功带标记、双失败显式 failed、永久 400 跳过总结。
 
 ## 静态检查
 
@@ -226,6 +231,7 @@ followup 返回 HTTP 4xx 且不是 429 时：
 
 ```sh
 cargo test -p codex-plus-core --lib web_search_transient_followup_retry_can_continue_searching -- --exact
+cargo test -p codex-plus-core --lib web_search_summary_fallback_marks_completed_answer -- --exact
 cargo test -p codex-plus-core --lib web_search_followup_and_summary_failure_returns_failed_search_results -- --exact
 cargo test -p codex-plus-core --lib web_search_permanent_followup_failure_skips_summary -- --exact
 cargo test -p codex-plus-core --lib web_search_retry_incomplete_stream_fails_without_summary -- --exact
@@ -251,6 +257,6 @@ node scripts/relaunch-local.mjs
 
 ## PR 材料
 
-上游 PR 标题与正文草案：`pr-body-websearch-hardening-20261206.md`。
+上游 PR 标题与正文草案：`pr-body-websearch-hardening-20261206.md`，路径已在上述文档提交和后续文档修订提交中。
 
 本单未创建 PR，也未调用 `gh pr create`。PR 计划在项目主本地验证通过后另行创建；文档提交与代码提交独立，便于向上游提 PR 时只摘取代码改动。
