@@ -4023,6 +4023,9 @@ impl ChatSseToResponsesConverter {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.failed {
+            return Vec::new();
+        }
         append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
         while let Some(block) = take_sse_block(&mut self.buffer) {
@@ -4122,6 +4125,12 @@ impl ChatSseToResponsesConverter {
             Some(&error),
         );
         output.into_bytes()
+    }
+
+    /// 为最终的 response.completed 附加内部可识别元数据。
+    /// 不改变正文；与客户端原始 metadata 合并，不认识的客户端会自然忽略。
+    pub(crate) fn set_final_response_metadata(&mut self, metadata: Value) {
+        self.state.response_metadata = Some(metadata);
     }
 
     /// 二段输出沿用同一个 response id 与 output_index 序列，不再发送 response.created。
@@ -9342,6 +9351,8 @@ struct ChatSseState {
     refusal: Option<String>,
     tool_context: CodexToolContext,
     original_request: Option<Value>,
+    /// 上游响应正常结束后附加到 completed response 对象的机器可读元数据。
+    response_metadata: Option<Value>,
 }
 
 impl Default for ChatSseState {
@@ -9368,6 +9379,7 @@ impl Default for ChatSseState {
             refusal: None,
             tool_context: CodexToolContext::default(),
             original_request: None,
+            response_metadata: None,
         }
     }
 }
@@ -9836,6 +9848,9 @@ impl ChatSseState {
             response["error"] = json!({ "code": "invalid_prompt", "message": message });
         }
         copy_response_request_fields(&mut response, self.original_request.as_ref());
+        if let Some(metadata) = self.response_metadata.take() {
+            append_response_metadata(&mut response, metadata);
+        }
         self.final_response_usage = crate::request_log::converted_final_response_usage(
             &response,
             self.upstream_usage.as_ref().and_then(crate::request_log::usage_from_usage_value),
@@ -14206,6 +14221,24 @@ fn copy_response_request_fields(response: &mut Value, original_request: Option<&
     }
 }
 
+fn append_response_metadata(response: &mut Value, metadata: Value) {
+    match (response.get_mut("metadata"), metadata) {
+        (Some(Value::Object(existing)), Value::Object(additional)) => {
+            existing.extend(additional);
+        }
+        (Some(Value::Null), metadata) | (None, metadata) => {
+            response["metadata"] = metadata;
+        }
+        (Some(existing), additional) => {
+            let original = existing.clone();
+            *existing = json!({
+                "codexPlusOriginalMetadata": original,
+                "codexPlus": additional
+            });
+        }
+    }
+}
+
 fn responses_arguments_to_chat(value: &Value) -> String {
     match value {
         Value::String(text) => normalize_chat_tool_arguments_string(text),
@@ -14992,6 +15025,36 @@ mod response_compatibility_tests {
         .unwrap();
         assert!(second.contains("event: response.output_item.added"));
         assert!(second.contains("\"type\":\"web_search_call\""));
+    }
+
+    #[test]
+    fn final_response_metadata_merges_without_changing_answer_text() {
+        let request = json!({
+            "model": "fixture-model",
+            "input": "hi",
+            "stream": true,
+            "tools": [{ "type": "web_search" }],
+            "metadata": { "client": "preserved" }
+        });
+        let mut converter = ChatSseToResponsesConverter::with_web_search_orchestration(&request);
+        converter.push_bytes(
+            b"data: {\"id\":\"chatcmpl-summary\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"answer text\"}}]}\n\n",
+        );
+        converter.set_final_response_metadata(json!({
+            "codex_plus_web_search": { "answer_source": "summary_fallback" }
+        }));
+        let completed = String::from_utf8(converter.finish()).unwrap();
+        let response = completed_response_from_sse(&completed);
+
+        assert_eq!(response["response"]["metadata"]["client"], "preserved");
+        assert_eq!(
+            response["response"]["metadata"]["codex_plus_web_search"]["answer_source"],
+            "summary_fallback"
+        );
+        assert_eq!(
+            response["response"]["output"][0]["content"][0]["text"],
+            "answer text"
+        );
     }
 
     fn completed_response_from_sse(sse: &str) -> Value {
