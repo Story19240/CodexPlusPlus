@@ -3261,9 +3261,13 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
                 web_search.insert(key.to_string(), Value::String(value.trim().to_string()));
             }
         }
-        for key in ["resultLimit", "timeoutSeconds"] {
+        for key in ["resultLimit", "maxRounds", "timeoutSeconds"] {
             if let Some(value) = patch.get(key).and_then(Value::as_u64) {
-                let (min, max) = if key == "resultLimit" { (1, 20) } else { (1, 60) };
+                let (min, max) = match key {
+                    "resultLimit" => (1, 20),
+                    "maxRounds" => (1, 10),
+                    _ => (1, 60),
+                };
                 web_search.insert(key.to_string(), Value::from(value.clamp(min, max)));
             }
         }
@@ -4824,6 +4828,7 @@ mod tests {
                     "provider": "tavily",
                     "tavilyApiKey": "tavily-key",
                     "resultLimit": 99,
+                    "maxRounds": 99,
                     "timeoutSeconds": 61
                 }
             }))
@@ -4836,6 +4841,7 @@ mod tests {
         assert_eq!(updated.web_search.tavily_api_key, "tavily-key");
         assert_eq!(updated.web_search.tavily_api_key_env, "TAVILY_API_KEY");
         assert_eq!(updated.web_search.result_limit, 20);
+        assert_eq!(updated.web_search.max_rounds, 10);
         assert_eq!(updated.web_search.timeout_seconds, 60);
         assert_eq!(updated.codex_app_path, initial.codex_app_path);
         assert_eq!(updated.relay_profiles, initial.relay_profiles);
