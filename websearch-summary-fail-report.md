@@ -1,7 +1,7 @@
 # Web Search 总结失败处理报告
 
-日期：2026-12-06  
-基线：`codex/merge-upstream-20261206` 尖端 `c2a3eb19`  
+日期：2026-12-06
+基线：`codex/merge-upstream-20261206` 尖端 `c2a3eb19`
 工作分支：`codex/websearch-summary-fail-20261206`
 
 ## 调查结论
