@@ -189,3 +189,52 @@
 本轮只改 `launcher.rs` 的 `#[cfg(test)]` 测试辅助层与两个测试调用点，以及本报告；未改任何生产代码，`diagnostic_log.rs` 也完全未改。未改 fixture、mock、上游响应或期望值，未调用 `clear_diagnostic_log()`，未调整测试并行度。
 
 按订单要求，本工作站未构建、未运行测试；测试验收仍由项目主的本地电脑执行。
+
+## 第五轮（诊断测试串行化）
+
+### 修正后的根因与对照实验
+
+第四轮的 `diagnostic_baseline` 只能排除本测试开始之前已写入的事件，挡不住本测试窗口内由另一个并行测试写入的事件。`web_search_summary_fallback_marks_completed_answer` 的 `succeeded=false` 的 `followup_retry_result` 可能在本测试自己的事件之后写入；`assert_transient_followup_diagnostic` 内的 `.rev().find()` 因而仍会取到其他测试的结果。触发条件是共享日志上的并发读写，因此本轮在 `proxy_stream_tests` 内加入模块级 `WEB_SEARCH_DIAGNOSTIC_LOCK`，串行化所有相关读写测试。
+
+调度方 2026-12-07 晚在 Legion、尖端 `759ef205` 的三组对照实验为：
+
+1. 单独运行 `web_search_transient_followup_retry_can_continue_searching`：`1 passed`。
+2. 整组串行运行 `cargo test -p codex-plus-core --lib web_search -- --test-threads=1`：**51/51 全过**。这里仅记录诊断实验，没有把该参数写入配置或命令。
+3. 整组默认并行运行：**50 通过 / 1 失败**，失败仍是该测试的 `followup_retry_result.succeeded` 断言，期望 `true`、实际读到 `false`。
+
+### 持锁测试完整清单
+
+锁使用 `unwrap_or_else(|poisoned| poisoned.into_inner())` 获取，避免前一条失败测试的 panic 造成后续测试全部失败。五个测试均在测试本体中等待被测 `tokio::spawn` 任务结束，guard 覆盖整个流程及断言。
+
+类别 A：读取 web_search 诊断事件。
+
+1. `web_search_transient_followup_retry_can_continue_searching`
+   - 持锁后调用 `web_search_diagnostic_events()` 记录基线，并在末尾再次读取事件、调用 `assert_transient_followup_diagnostic`。
+   - 同属于类别 B：`POST /v1/chat/completions` 的第一个 mock 返回 503 和 `router policy class ... max_wait_ms limit reached` 错误体，`up_to_n_times(1)` 后接 200 搜索调用，必然产生瞬时重试 decision/result。
+2. `web_search_summary_fallback_marks_completed_answer`
+   - 持锁后调用 `web_search_diagnostic_events()` 记录基线，并在末尾读取事件、调用 `assert_transient_followup_diagnostic`，同时检查 `summary_fallback_answer`。
+   - 同属于类别 B：同一 followup 路径的前两个 mock 分别返回 503，错误体为 `router policy class ... max_wait_ms limit reached` 和 `router queue wait limit reached`，各限一次，第三个 200 mock 是总结请求。
+3. `web_search_permanent_followup_failure_skips_summary`
+   - 调用 `web_search_diagnostic_events()` 后检查永久失败 decision 与 fast-fail 事件，必须与其他写入者互斥。
+   - 其 followup mock 仅返回 400 和 `invalid tool history`，属于永久失败，不产生 `followup_retry_result`，故不属于类别 B。
+
+类别 B：产生瞬时 followup 重试 decision/result 事件。
+
+1. `web_search_followup_and_summary_failure_returns_failed_search_results`
+   - `POST /v1/chat/completions` mock 对 followup、瞬时重试及总结请求持续返回 503，错误体为 `router queue wait limit reached`；请求数断言要求前两次为同体 followup，第三次为无工具总结。
+   - 不读取诊断事件，但其 result 事件可能污染类别 A 的快照，因此必须持锁。
+2. `web_search_transient_followup_retry_can_continue_searching`
+   - 枚举依据见类别 A，第 1 条。
+3. `web_search_summary_fallback_marks_completed_answer`
+   - 枚举依据见类别 A，第 2 条。
+4. `web_search_retry_incomplete_stream_fails_without_summary`
+   - 第一个 followup mock 返回一次 503 和 `router queue wait limit reached`，第二个 mock 返回 200 但 SSE 缺少 `[DONE]`，请求数断言为两次；瞬时重试 decision/result 在消费不完整流之前已写入。
+   - 不读取诊断事件，仍按产生者持锁。
+
+其余 web_search 测试的 followup mock 均返回 200，或无 followup 请求；搜索 provider 的 500 只走 provider 降级，不是 followup 瞬时失败，均不列入类别 B。全仓 Rust 测试扫描确认，没有其他模块调用上述诊断辅助函数或 `send_web_search_followup_with_transient_retry`，因此无其他模块需要加锁。
+
+### 改动范围声明
+
+本轮只在 `launcher.rs` 的 `#[cfg(test)]` 测试模块增加锁定义和五处持锁，并追加本报告。未改动任何生产代码、fixture、mock、上游响应或期望值；两条诊断断言的 `true/false` 和状态码期望均保持原样。第四轮的基线切片原样保留，未调用 `clear_diagnostic_log()`，也未通过调整测试并行度绕过问题。
+
+按订单要求，本工作站只做静态检索、编辑和 `git diff --check`，未构建、未运行测试；构建与全量验证留在项目主的本地电脑执行。
