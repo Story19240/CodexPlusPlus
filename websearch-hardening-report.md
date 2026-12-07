@@ -275,7 +275,7 @@ node scripts/relaunch-local.mjs
 
 本轮代码改了两类问题：失败对象的响应类型由裸 `reqwest::Response` 修正为 `UpstreamProxyResponse`，并补上总结通知在 move 后仍可使用所需的克隆语义。未修改 `protocol_proxy.rs`，未放宽、删除或改名任何测试，7 个定向测试的既有断言未改变；没有需要改变既定行为才能编译通过的问题，因此本节没有待决问题。
 
-工作站只做静态检查，本机没有运行 cargo 测试、前端测试或 release 构建，也没有启动本地应用。已通过 `git diff --check`；文件中无冲突标记残留，7 个定向测试名称已核对存在。`rustfmt --edition 2024 --config author <file> --check` 对本次改动的 Rust 文件通过。没有把未在本机实际运行的验证写成通过结论。
+工作站只做静态检查，本机没有运行 cargo 测试、前端测试或 release 构建，也没有启动本地应用。已通过 `git diff --check`；文件中无冲突标记残留，7 个定向测试名称已核对存在。没有把未在本机实际运行的验证写成通过结论。全仓 `cargo fmt --all -- --check` 仍会报出大量存量格式差异，本轮没有用其失败结果判定代码错误。
 
 项目主本地重验顺序仍为：7 个定向测试 → `web_search` 组 → core 全量 → `node --test apps/codex-plus-manager/src/web-search-settings.test.ts` → release 构建。`pr-body-websearch-hardening-20261206.md` 的测试证据占位保持不动，待本地实际执行后再填写。
 
