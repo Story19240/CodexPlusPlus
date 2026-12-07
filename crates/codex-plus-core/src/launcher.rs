@@ -13114,7 +13114,7 @@ mod proxy_stream_tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
-                "error": { "message": "summary unreachable" }
+                "error": { "message": "router queue wait limit reached" }
             })))
             .mount(&followup_model_server)
             .await;
