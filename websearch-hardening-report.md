@@ -257,6 +257,28 @@ node scripts/relaunch-local.mjs
 
 最后一条会重新构建前端与管理器并启动固定 bundle，供项目主实际复测。
 
+## 本地验证修复轮（2026-12-07）
+
+本轮只修复分支 `codex/websearch-hardening-20261206` 在 `0b800a22` 上执行 `cargo test -p codex-plus-core --lib web_search` 时的 7 个编译错误，续加提交，不改写既有历史。代码/测试修复提交为 `5cb668fe fix(web-search): repair hardening test compile errors`；本节随独立文档提交记录。
+
+### 逐条根因与改法
+
+1. `error[E0609]: no field 'status_code' on type 'reqwest::Response'`（原定位 `launcher.rs:6337`）：`WebSearchFollowupFailure.response` 声明为 `Option<reqwest::Response>`，而分类函数构造失败对象时传入的是 `UpstreamProxyResponse`，后续摘要读取又按包装类型取 `status_code`。字段类型改为 `Option<crate::protocol_proxy::UpstreamProxyResponse>`，恢复为分类函数实际持有的包装响应。
+2. `error[E0609]: no field 'content_type' on type 'reqwest::Response'`（原定位 `launcher.rs:6338`）：与上一条同源。摘要读取从包装响应取 `content_type`，再继续用 `upstream_error_message` 的既有有界预览逻辑。
+3. `error[E0599]: no method named 'take_response' found for struct 'reqwest::Response'`（原定位 `launcher.rs:6340`）：`take_response()` 属于 `UpstreamProxyResponse`。字段类型修正后，摘要读取先用 `take_response()` 从包装响应取出 `reqwest::Response`，再交给 `read_limited_upstream_body` 读取正文。
+4. `error[E0308]: mismatched types`（原定位 `launcher.rs:6400`，expected `Response`、found `UpstreamProxyResponse`）：`classify_web_search_followup_response` 接收的是 `UpstreamProxyResponse`，失败对象字段此前却要求 `reqwest::Response`。修正字段类型后，失败对象保存包装响应，接下来仍可基于状态码和有界摘要判断瞬时/永久分类或走总结回退。
+5. `error[E0382]: use of moved value: 'notice'`（原定位 `launcher.rs:6904`）：总结请求构造参数按值消费通知，后续 `matches!` 又要判断通知是否为 `UpstreamFailed`。构造参数改为 `Some(notice.clone())`，让后续匹配可安全借用；标记语义未改，只在总结回退且通知为 `UpstreamFailed` 时设置在最终 completed response 上，正常答案、到顶收尾和失败出口不设此标记。
+6. `error[E0425]: cannot find value 'settings' in this scope`（原定位 `launcher.rs:12709`）：`web_search_live_stream_preserves_reasoning_and_merges_followup` 在后续 `settings.web_search = ...` 之前漏了 settings 声明。按同模块兄弟测试的既有模式补 `let mut settings = BackendSettings::default();`，再设置 `web_search`。
+7. `error[E0425]: cannot find value 'settings' in this scope`（原定位 `launcher.rs:12738`）：同一个测试随后把 `settings` 填入 `WebSearchExecutionContext`，与上一条共用同一缺失声明。补上后构造出的启用 Exa、`result_limit: 1`、`max_rounds: 3`、`timeout_seconds: 5` 与基线同名测试一致，不改变测试断言。
+
+### 范围与遗留
+
+本轮代码改了两类问题：失败对象的响应类型由裸 `reqwest::Response` 修正为 `UpstreamProxyResponse`，并补上总结通知在 move 后仍可使用所需的克隆语义。未修改 `protocol_proxy.rs`，未放宽、删除或改名任何测试，7 个定向测试的既有断言未改变；没有需要改变既定行为才能编译通过的问题，因此本节没有待决问题。
+
+工作站只做静态检查，本机没有运行 cargo 测试、前端测试或 release 构建，也没有启动本地应用。已通过 `git diff --check`；文件中无冲突标记残留，7 个定向测试名称已核对存在。`rustfmt --edition 2024 --config author <file> --check` 对本次改动的 Rust 文件通过。没有把未在本机实际运行的验证写成通过结论。
+
+项目主本地重验顺序仍为：7 个定向测试 → `web_search` 组 → core 全量 → `node --test apps/codex-plus-manager/src/web-search-settings.test.ts` → release 构建。`pr-body-websearch-hardening-20261206.md` 的测试证据占位保持不动，待本地实际执行后再填写。
+
 ## PR 材料
 
 上游 PR 标题与正文草案：`pr-body-websearch-hardening-20261206.md`，路径已在上述文档提交和后续文档修订提交中。
