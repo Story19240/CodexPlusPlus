@@ -6331,7 +6331,7 @@ impl WebSearchFollowupFailure {
         if !self.summary.is_empty() {
             return self.summary.clone();
         }
-        let Some(response) = self.response.take() else {
+        let Some(mut response) = self.response.take() else {
             return String::new();
         };
         let status_code = response.status_code;
