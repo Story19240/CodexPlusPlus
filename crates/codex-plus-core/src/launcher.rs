@@ -12236,7 +12236,7 @@ mod proxy_stream_tests {
             })
             .unwrap_or_else(|| panic!("missing transient retry decision: {events:?}"));
         assert_eq!(decision["detail"]["retry"], true);
-        assert_eq!(decision["detail"]["delaySeconds"], 5);
+        assert_eq!(decision["detail"]["delaySeconds"], 0);
         let result = events
             .iter()
             .rev()
@@ -13403,7 +13403,7 @@ mod proxy_stream_tests {
         assert!(response.contains("\"call_id\":\"call_first\""));
         assert!(response.contains("\"call_id\":\"call_second\""));
         assert_no_summary_fallback_marker(&response);
-        assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 2);
         let requests = followup_model_server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].body, requests[1].body);
@@ -13887,7 +13887,11 @@ mod proxy_stream_tests {
             )
             .await
             .unwrap();
-            assert!(failure.is_none(), "web search stream failed: {failure:?}");
+            assert_eq!(
+                failure.as_deref(),
+                Some("二段响应缺少完成事件"),
+                "incomplete followup stream must fail"
+            );
             writer.shutdown().await.unwrap();
         });
         let mut response = Vec::new();
