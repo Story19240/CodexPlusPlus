@@ -102,3 +102,33 @@
 共同复位仍位于 followup 请求及瞬时重试已经成功、消费本轮任何字节之前；永久失败、重试仍失败和总结回退都在此前分流。重试请求体、重试次数、`search_round` 与已累积搜索结果均不经过该复位，因此没有证据支持把复位提前到重试之前，或把完整复位退回成仅清 tools。
 
 本轮按订单只做静态检查，不构建、不运行测试。生产代码与测试均保持 `45fb5389` 原样；待项目主明确处理上述三处测试契约矛盾后，再在本地电脑重跑定向测试和 web_search 全组。
+
+## 第三轮（裁决执行）
+
+依据项目主于 2026-12-07 作出的裁决，按第二轮逐项核查结论修正三条测试断言；生产行为保持不变。
+
+1. `web_search_retry_incomplete_stream_fails_without_summary`
+   - 改前：`assert!(failure.is_none(), "web search stream failed: {failure:?}");`
+   - 改后：
+
+     ```rust
+     assert_eq!(
+         failure.as_deref(),
+         Some("二段响应缺少完成事件"),
+         "incomplete followup stream must fail"
+     );
+     ```
+
+   - 新断言同时确认 `failure` 为 `Some`，且内容是不完整二段流的真实失败原因；既有 `response.failed` / `stream_incomplete` 断言原样保留。
+
+2. `web_search_summary_fallback_marks_completed_answer`
+   - 改前：`assert_eq!(decision["detail"]["delaySeconds"], 5);`
+   - 改后：`assert_eq!(decision["detail"]["delaySeconds"], 0);`
+   - 期望值与测试自身的 `WebSearchTestRetryDelayGuard::disable()` 零延迟设置一致，延迟设置未改。
+
+3. `web_search_transient_followup_retry_can_continue_searching`
+   - 改前：`assert_eq!(search_server.received_requests().await.unwrap().len(), 1);`
+   - 改后：`assert_eq!(search_server.received_requests().await.unwrap().len(), 2);`
+   - 搜索次数覆盖 fixture 中第一轮 `Codex` 与重试成功后第二轮 `Rust` 的两次搜索，fixture 与 mock 均未改。
+
+本轮未改任何生产代码，也未改上述测试的 fixture、mock 或其他断言。按订单要求，本机不构建、不运行测试；构建与全量验证留在项目主的本地电脑执行。
