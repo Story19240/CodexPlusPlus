@@ -279,6 +279,11 @@ node scripts/relaunch-local.mjs
 
 项目主本地重验顺序仍为：7 个定向测试 → `web_search` 组 → core 全量 → `node --test apps/codex-plus-manager/src/web-search-settings.test.ts` → release 构建。`pr-body-websearch-hardening-20261206.md` 的测试证据占位保持不动，待本地实际执行后再填写。
 
+### 修复轮二
+
+错误：`error[E0596]: cannot borrow 'response' as mutable, as it is not declared as mutable`（`crates/codex-plus-core/src/launcher.rs:6340`，编译原文中的源行）。
+改法：`response_error_summary` 中的绑定改为 `let Some(mut response) = self.response.take()`，不改其他逻辑、行为语义或测试。
+
 ## PR 材料
 
 上游 PR 标题与正文草案：`pr-body-websearch-hardening-20261206.md`，路径已在上述文档提交和后续文档修订提交中。
