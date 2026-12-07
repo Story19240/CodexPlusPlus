@@ -12250,10 +12250,12 @@ mod proxy_stream_tests {
 
     fn assert_transient_followup_diagnostic(
         events: &[Value],
+        diagnostic_baseline: usize,
         search_round: u64,
         retry_succeeded: bool,
         retry_status_code: Option<u16>,
     ) {
+        let events = &events[diagnostic_baseline..];
         let (_, result) = web_search_retry_diagnostic(events, search_round);
         assert_eq!(result["detail"]["succeeded"], retry_succeeded);
         assert_eq!(
@@ -13259,6 +13261,7 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let diagnostic_baseline = web_search_diagnostic_events().len();
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/search"))
@@ -13414,7 +13417,7 @@ mod proxy_stream_tests {
             )
         );
         let events = web_search_diagnostic_events();
-        assert_transient_followup_diagnostic(&events, 1, true, Some(200));
+        assert_transient_followup_diagnostic(&events, diagnostic_baseline, 1, true, Some(200));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13425,6 +13428,7 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let diagnostic_baseline = web_search_diagnostic_events().len();
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/search"))
@@ -13586,7 +13590,7 @@ mod proxy_stream_tests {
         assert!(summary.get("tools").is_none());
 
         let events = web_search_diagnostic_events();
-        assert_transient_followup_diagnostic(&events, 1, false, Some(503));
+        assert_transient_followup_diagnostic(&events, diagnostic_baseline, 1, false, Some(503));
         assert!(events.iter().any(|record| {
             record["event"] == "web_search.summary_fallback_answer"
                 && record["detail"]["stage"] == "summary"
