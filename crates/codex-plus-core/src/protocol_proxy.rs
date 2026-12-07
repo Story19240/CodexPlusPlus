@@ -4143,6 +4143,7 @@ impl ChatSseToResponsesConverter {
         // 新搜索调用后再 finish。
         self.defer_completion = true;
         self.saw_done = false;
+        self.state.completed = false;
     }
 
     /// 兼容二段上游返回 JSON：作为单块 Chat SSE 送入同一个续接转换器。
@@ -14224,7 +14225,7 @@ fn copy_response_request_fields(response: &mut Value, original_request: Option<&
 fn append_response_metadata(response: &mut Value, metadata: Value) {
     match (response.get_mut("metadata"), metadata) {
         (Some(Value::Object(existing)), Value::Object(additional)) => {
-            existing.extend(additional);
+            merge_json_object(existing, additional);
         }
         (Some(Value::Null), metadata) | (None, metadata) => {
             response["metadata"] = metadata;
@@ -14235,6 +14236,23 @@ fn append_response_metadata(response: &mut Value, metadata: Value) {
                 "codexPlusOriginalMetadata": original,
                 "codexPlus": additional
             });
+        }
+    }
+}
+
+fn merge_json_object(
+    existing: &mut serde_json::Map<String, Value>,
+    additional: serde_json::Map<String, Value>,
+) {
+    for (key, value) in additional {
+        match (existing.get_mut(&key), value) {
+            (Some(Value::Object(existing)), Value::Object(additional)) => {
+                merge_json_object(existing, additional);
+            }
+            (Some(existing), value) => *existing = value,
+            (None, value) => {
+                existing.insert(key, value);
+            }
         }
     }
 }

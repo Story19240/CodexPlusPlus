@@ -6321,15 +6321,16 @@ struct WebSearchFollowupFailure {
     class: WebSearchFollowupFailureClass,
     error_kind: &'static str,
     status_code: Option<u16>,
-    summary: String,
+    /// 包装响应只能取出一次。摘要单独缓存，供重试和回退共用且只读取一次。
+    summary: Option<String>,
     response: Option<crate::protocol_proxy::UpstreamProxyResponse>,
     retried: bool,
 }
 
 impl WebSearchFollowupFailure {
     async fn response_error_summary(&mut self) -> String {
-        if !self.summary.is_empty() {
-            return self.summary.clone();
+        if let Some(summary) = &self.summary {
+            return summary.clone();
         }
         let Some(mut response) = self.response.take() else {
             return String::new();
@@ -6337,12 +6338,7 @@ impl WebSearchFollowupFailure {
         let status_code = response.status_code;
         let content_type = response.content_type.clone();
         let error = async move {
-            let mut response = response.take_response()?;
-            let body = crate::protocol_proxy::read_limited_upstream_body(
-                &mut response,
-                WEB_SEARCH_FOLLOWUP_BODY_LIMIT,
-            )
-            .await?;
+            let body = response.read_body().await?;
             Ok::<_, anyhow::Error>(crate::protocol_proxy::upstream_error_message(
                 status_code,
                 &content_type,
@@ -6350,16 +6346,12 @@ impl WebSearchFollowupFailure {
             ))
         }
         .await;
-        match error {
-            Ok(summary) => {
-                self.summary = summary;
-                self.summary.clone()
-            }
-            Err(error) => {
-                self.summary = format!("读取上游错误响应失败：{error}");
-                self.summary.clone()
-            }
-        }
+        let summary = match error {
+            Ok(summary) => summary,
+            Err(error) => format!("读取上游错误响应失败：{error}"),
+        };
+        self.summary = Some(summary.clone());
+        summary
     }
 }
 
@@ -6374,7 +6366,7 @@ fn classify_web_search_followup_send_error(send_error: &anyhow::Error) -> WebSea
         class: WebSearchFollowupFailureClass::Transient,
         error_kind,
         status_code: None,
-        summary: message,
+        summary: Some(message),
         response: None,
         retried: false,
     }
@@ -6396,7 +6388,7 @@ fn classify_web_search_followup_response(
         class,
         error_kind: "http_status",
         status_code: Some(status_code),
-        summary: String::new(),
+        summary: None,
         response: Some(response),
         retried: false,
     })
@@ -6481,14 +6473,16 @@ async fn send_web_search_followup_with_transient_retry(
     .await?;
     if let Err(retry_failure) = retried.as_mut() {
         let retry_message = retry_failure.response_error_summary().await;
-        failure.summary = if failure.status_code.is_some() && retry_failure.status_code.is_some() {
+        failure.summary = Some(if failure.status_code.is_some()
+            && retry_failure.status_code.is_some()
+        {
             format!("{retry_message}（重试后）")
         } else {
             format!(
                 "{retry_message}（首次请求：{}）",
-                bounded_web_search_followup_error_message(&failure.summary)
+                bounded_web_search_followup_error_message(&upstream_error)
             )
-        };
+        });
         failure.class = retry_failure.class;
         failure.retried = true;
         retried = Err(failure);
@@ -6642,6 +6636,10 @@ async fn finish_web_search_with_model_summary(
     search_round: usize,
 ) -> anyhow::Result<()> {
     let max_rounds = usize::from(context.settings.web_search.max_rounds);
+    let summary_is_fallback = matches!(
+        &notice,
+        crate::web_search::WebSearchFollowupNotice::UpstreamFailed { .. }
+    );
     let summary_request =
         match crate::web_search::build_web_search_followup_request_with_web_search_tool(
             chat_request,
@@ -6900,10 +6898,7 @@ async fn finish_web_search_with_model_summary(
     }
     // 收尾请求成功：模型的总结按普通二段响应转发，客户端能看到最终答案。
     converter.resume_after_web_search(&parsed.id);
-    if matches!(
-        &notice,
-        crate::web_search::WebSearchFollowupNotice::UpstreamFailed { .. }
-    ) {
+    if summary_is_fallback {
         mark_web_search_summary_fallback(converter, search_round);
     }
     let output = converter.push_parsed_chat_response(&summary_parsed);
@@ -7366,9 +7361,7 @@ async fn forward_web_search_protocol_proxy_stream(
         {
             Ok(Ok(response)) => response,
             Ok(Err(mut failure)) => {
-                let upstream_message = bounded_web_search_followup_error_message(
-                    &failure.response_error_summary().await,
-                );
+                let upstream_message = failure.response_error_summary().await;
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "web_search.followup_fallback",
                     serde_json::json!({
@@ -7403,7 +7396,7 @@ async fn forward_web_search_protocol_proxy_stream(
                         .unwrap_or_else(|| "未知状态码".to_string());
                     let reason = format!(
                         "Web 搜索已完成，但模型 followup 请求因{retry_label}返回 {status_code}：{}；已按永久错误跳过模型总结请求，请重试。",
-                        bounded_web_search_followup_error_message(&upstream_message)
+                        upstream_message
                     );
                     let failed_outputs = failed_web_search_outputs(&current_search_calls, &reason);
                     fail_web_search_after_permanent_followup_error(
@@ -7449,7 +7442,6 @@ async fn forward_web_search_protocol_proxy_stream(
             }
         };
 
-        converter.resume_after_web_search(&current_parsed.id);
         if followup.is_stream {
             let response = followup.take_response()?;
             if let Some(reason) =
@@ -7498,6 +7490,7 @@ async fn forward_web_search_protocol_proxy_stream(
                 ));
             }
         } else {
+            converter.resume_after_web_search(&current_parsed.id);
             let mut response = followup.take_response()?;
             let body = crate::protocol_proxy::read_limited_upstream_body(
                 &mut response,
@@ -12706,8 +12699,7 @@ mod proxy_stream_tests {
             websocket: None,
         };
 
-        let mut settings = BackendSettings::default();
-        settings.web_search = WebSearchSettings {
+        let settings = WebSearchSettings {
             enabled: true,
             provider: WebSearchProvider::Exa,
             exa_api_key: "exa-key".to_string(),
@@ -12736,7 +12728,10 @@ mod proxy_stream_tests {
                 "stream": true,
                 "tools": [{ "type": "web_search" }]
             }),
-            settings,
+            settings: BackendSettings {
+                web_search: settings,
+                ..BackendSettings::default()
+            },
             original_user_agent: None,
             beta_features: None,
             search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -12948,8 +12943,7 @@ mod proxy_stream_tests {
             websocket: None,
         };
 
-        let mut settings = BackendSettings::default();
-        settings.web_search = WebSearchSettings {
+        let settings = WebSearchSettings {
             enabled: true,
             provider: WebSearchProvider::Exa,
             exa_api_key: "exa-key".to_string(),
@@ -12980,7 +12974,10 @@ mod proxy_stream_tests {
                 "tools": [{ "type": "web_search" }],
                 "tool_choice": { "type": "web_search" }
             }),
-            settings,
+            settings: BackendSettings {
+                web_search: settings,
+                ..BackendSettings::default()
+            },
             original_user_agent: None,
             beta_features: None,
             search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -13153,8 +13150,7 @@ mod proxy_stream_tests {
             websocket: None,
         };
 
-        let mut settings = BackendSettings::default();
-        settings.web_search = WebSearchSettings {
+        let settings = WebSearchSettings {
             enabled: true,
             provider: WebSearchProvider::Exa,
             exa_api_key: "exa-key".to_string(),
@@ -13183,7 +13179,10 @@ mod proxy_stream_tests {
                 "stream": true,
                 "tools": [{ "type": "web_search" }]
             }),
-            settings,
+            settings: BackendSettings {
+                web_search: settings,
+                ..BackendSettings::default()
+            },
             original_user_agent: None,
             beta_features: None,
             search_endpoint: Some(format!("{}/search", search_server.uri())),
