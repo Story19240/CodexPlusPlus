@@ -12177,6 +12177,8 @@ mod proxy_stream_tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    static WEB_SEARCH_DIAGNOSTIC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn completed_response_from_sse(sse: &str) -> serde_json::Value {
         for block in sse.split("\n\n") {
             if !block.contains("event: response.completed") {
@@ -13083,6 +13085,9 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/search"))
@@ -13261,6 +13266,9 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let diagnostic_baseline = web_search_diagnostic_events().len();
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -13428,6 +13436,9 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let diagnostic_baseline = web_search_diagnostic_events().len();
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -13607,6 +13618,9 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/search"))
@@ -13765,6 +13779,9 @@ mod proxy_stream_tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/search"))
