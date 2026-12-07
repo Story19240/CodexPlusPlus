@@ -9675,6 +9675,22 @@ impl ChatSseState {
     }
 
     fn push_tool_call_delta_into(&mut self, tool_call: &Value, output: &mut String) {
+        let diag_function = tool_call.get("function").unwrap_or(&Value::Null);
+        eprintln!(
+            "[DIAG-WS] push_tool_call_delta_into id={} function.name={} function.arguments={}",
+            tool_call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("<none>"),
+            diag_function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<none>"),
+            diag_function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("<none>")
+        );
         let chat_index = tool_call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         let id_delta = tool_call
             .get("id")

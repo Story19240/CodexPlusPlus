@@ -106,7 +106,14 @@ impl ParsedChatResponse {
                 .get("arguments")
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
-            let queries = query_from_arguments(arguments)
+            eprintln!("[DIAG-WS] web_search call_id={call_id} arguments={arguments}");
+            let diag_queries = query_from_arguments(arguments);
+            if let Err(error) = &diag_queries {
+                eprintln!(
+                    "[DIAG-WS] web_search query_from_arguments call_id={call_id} error={error:?}"
+                );
+            }
+            let queries = diag_queries
                 .with_context(|| format!("web_search 调用 {call_id} 缺少有效查询词"))?;
             calls.push(WebSearchToolCall {
                 call_id: call_id.to_string(),

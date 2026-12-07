@@ -7097,6 +7097,9 @@ async fn forward_web_search_protocol_proxy_stream(
             first_output_at_ms,
         ));
     }
+    let diag_message =
+        serde_json::to_string(&first_parsed.message).unwrap_or_else(|_| "<none>".to_string());
+    eprintln!("[DIAG-WS] first_parsed.message JSON={diag_message}");
     let (search_calls, first_has_client_tool) =
         match first_parsed.web_search_calls_with_client_tools() {
             Ok(calls) => calls,
