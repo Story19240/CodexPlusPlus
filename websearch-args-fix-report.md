@@ -132,3 +132,60 @@
    - 搜索次数覆盖 fixture 中第一轮 `Codex` 与重试成功后第二轮 `Rust` 的两次搜索，fixture 与 mock 均未改。
 
 本轮未改任何生产代码，也未改上述测试的 fixture、mock 或其他断言。按订单要求，本机不构建、不运行测试；构建与全量验证留在项目主的本地电脑执行。
+
+## 第四轮（诊断日志隔离）
+
+### 根因与四条实测证据
+
+本轮根因是测试间共享诊断日志，而非重试生产行为错误：`recent_diagnostic_records()` 返回进程级全局日志快照，`web_search_retry_diagnostic()` 又用 `.rev().find()` 取最后一个匹配事件；并行测试的同名、同轮次事件因此可能被另一个测试误读。
+
+1. **单测通过**：调度方在 Legion 单独运行 `cargo test -p codex-plus-core --lib web_search_transient_followup_retry_can_continue_searching`，结果为 `1 passed`。代码复核也确认 `classify_web_search_followup_response` 对 200 响应返回 `Ok`，该测试自己的 `followup_retry_result` 应为 `succeeded=true`。
+2. **整组稳定复现**：调度方在 Legion 两次运行 `cargo test -p codex-plus-core --lib web_search`，均为 **50 通过 / 1 失败**，且都只有上述测试在诊断断言处失败。
+3. **全局内存日志**：`diagnostic_log.rs` 的 `MEMORY_LOG` 是进程内静态 `OnceLock<Mutex<VecDeque<DiagnosticRecord>>>`，`recent_diagnostic_records()` 直接遍历它的只读快照；web_search 测试流程开始前不会清空该日志。
+4. **并行失败事件来源**：`web_search_summary_fallback_marks_completed_answer` 的真实重试结果就是 `succeeded=false, statusCode=503`，其断言也明确期望这两个值。该事件若成为全局快照中最后一个匹配项，就会被期望 `true, Some(200)` 的测试通过 `.rev().find()` 错取。
+
+### 测试辅助层改动对照
+
+- `web_search_diagnostic_events()` 保持原样，仍负责取得并过滤全局快照；`web_search_retry_diagnostic()` 的事件名、字段名、轮次匹配、`.rev().find()` 及 decision 断言也保持原样。
+- `assert_transient_followup_diagnostic()` 新增 `diagnostic_baseline: usize` 参数，并先把事件切片再交给原查找辅助函数：
+
+  改前：
+
+  ```rust
+  let (_, result) = web_search_retry_diagnostic(events, search_round);
+  ```
+
+  改后：
+
+  ```rust
+  let events = &events[diagnostic_baseline..];
+  let (_, result) = web_search_retry_diagnostic(events, search_round);
+  ```
+
+  因此决策与结果事件都只在 `events[diagnostic_baseline..]` 内查找。
+
+- `web_search_transient_followup_retry_can_continue_searching` 在启动 mock 和被测流程前记录基线：
+
+  ```rust
+  let diagnostic_baseline = web_search_diagnostic_events().len();
+  ```
+
+  调用点由 `assert_transient_followup_diagnostic(&events, 1, true, Some(200))` 改为：
+
+  ```rust
+  assert_transient_followup_diagnostic(&events, diagnostic_baseline, 1, true, Some(200));
+  ```
+
+- `web_search_summary_fallback_marks_completed_answer` 同样在启动 mock 和被测流程前记录相同基线，调用点由 `assert_transient_followup_diagnostic(&events, 1, false, Some(503))` 改为：
+
+  ```rust
+  assert_transient_followup_diagnostic(&events, diagnostic_baseline, 1, false, Some(503));
+  ```
+
+两个调用点的 `true/false`、状态码、搜索轮次及其他端到端断言均未改变。
+
+### 改动范围声明
+
+本轮只改 `launcher.rs` 的 `#[cfg(test)]` 测试辅助层与两个测试调用点，以及本报告；未改任何生产代码，`diagnostic_log.rs` 也完全未改。未改 fixture、mock、上游响应或期望值，未调用 `clear_diagnostic_log()`，未调整测试并行度。
+
+按订单要求，本工作站未构建、未运行测试；测试验收仍由项目主的本地电脑执行。
