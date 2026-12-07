@@ -6322,7 +6322,7 @@ struct WebSearchFollowupFailure {
     error_kind: &'static str,
     status_code: Option<u16>,
     summary: String,
-    response: Option<reqwest::Response>,
+    response: Option<crate::protocol_proxy::UpstreamProxyResponse>,
     retried: bool,
 }
 
@@ -6648,7 +6648,7 @@ async fn finish_web_search_with_model_summary(
             parsed,
             request_search_outputs,
             false,
-            Some(notice),
+            Some(notice.clone()),
         ) {
             Ok(request) => request,
             Err(error) => {
@@ -6901,7 +6901,7 @@ async fn finish_web_search_with_model_summary(
     // 收尾请求成功：模型的总结按普通二段响应转发，客户端能看到最终答案。
     converter.resume_after_web_search(&parsed.id);
     if matches!(
-        notice,
+        &notice,
         crate::web_search::WebSearchFollowupNotice::UpstreamFailed { .. }
     ) {
         mark_web_search_summary_fallback(converter, search_round);
@@ -12706,6 +12706,7 @@ mod proxy_stream_tests {
             websocket: None,
         };
 
+        let mut settings = BackendSettings::default();
         settings.web_search = WebSearchSettings {
             enabled: true,
             provider: WebSearchProvider::Exa,
