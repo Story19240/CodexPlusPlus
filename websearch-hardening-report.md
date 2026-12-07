@@ -284,6 +284,52 @@ node scripts/relaunch-local.mjs
 错误：`error[E0596]: cannot borrow 'response' as mutable, as it is not declared as mutable`（`crates/codex-plus-core/src/launcher.rs:6340`，编译原文中的源行）。
 改法：`response_error_summary` 中的绑定改为 `let Some(mut response) = self.response.take()`，不改其他逻辑、行为语义或测试。
 
+### 修复轮三
+
+项目主在本地用 `cargo test -p codex-plus-core --lib web_search` 得到 47 个通过、4 个失败。本轮只定位并修复已列出的行为问题，未放宽、删除或改名任何测试断言；代码/测试修复提交与文档提交分开。
+
+代码提交：`24207444 fix(web-search): repair followup retry fallback state`。
+
+#### 逐条根因与改法
+
+1. `web_search_transient_followup_retry_can_continue_searching` 的 `response.completed` 数量为 2。
+
+   根因：首轮 Chat SSE 已在 `[DONE]` 处把 converter 的 `state.completed` 置为 true。瞬时 503 原样重试成功后，新二段响应经 `resume_after_web_search` 续接，但没有重置这个游标；二段 `[DONE]` 在 `finalize_into` 里直接跳过，最后 `finish()` 又完成一次。重试没有额外执行搜索轮次，多出的是二段结束事件。
+
+   改法：`crates/codex-plus-core/src/protocol_proxy.rs` 的 `ChatSseToResponsesConverter::resume_after_web_search` 在开始新响应段时重置 `self.state.completed = false`，与已有的 `saw_done = false`、文本和工具状态重置保持同一生命周期。搜索计数、重试次数和轮次上限均未改变。
+
+2. `web_search_summary_fallback_marks_completed_answer` 的 `codex_plus_web_search.answer_source` 为 0（JSON `Number(0)`，即查询路径不存在）。
+
+   根因：`append_response_metadata` 对两个 metadata 对象使用 `existing.extend(additional)`，属于浅合并。附加对象中的同名键会整体覆盖原值，嵌套键无法合并；已有的 `final_response_metadata_merges_without_changing_answer_text` 要求客户端 `metadata.client` 保留并附加 `codex_plus_web_search.answer_source`，浅合并不满足这一约定，导致 completed response 中找不到回退标记。
+
+   改法：`append_response_metadata` 保留原来的非对象边界处理，通过 `merge_json_object` 递归合并对象。标量、数组和类型不同时仍由附加值覆盖；对象值逐层合并。最终正常 completed response 的路径为 `response.completed.response.metadata.codex_plus_web_search.answer_source = "summary_fallback"`，客户端原有 metadata 保留，答案正文不修改。
+
+3. `web_search_followup_and_summary_failure_returns_failed_search_results` 的 failed 响应缺少 `router queue wait limit reached`。
+
+   实现根因与改法：瞬时错误第一次 503 后，重试结果再次失败时，原实现会再次读取同一个已经消费的 `UpstreamProxyResponse`，在不计 `stream_prefix` 的路径上得到空摘要或二次读取错误，覆盖首次摘要，也可能补上“重试后”改写首次上游正文。复核时还发现：本单把原始失败对象的 `summary` 置空，等待后续再读；而 fixture 的上游响应已经完成预读，`take_response()` 不能从缓存 body 中取到错误正文。`WebSearchFollowupFailure.summary` 改为 `Option<String>` 缓存，首次摘要只读取一次，包括读取失败；后续 retry → summary fallback 复用缓存，不再消费同一个响应。摘要读取从 `take_response()` 改为抽象层的 `UpstreamProxyResponse::read_body()`，优先读取包装中的预读 body 与 `stream_prefix`，仅在无缓冲时消费原始响应；`read_limited_upstream_body` 仍用于需要按既有 body 上限直接校验的流路径。重试后失败时，最终 failed 摘要保留缓存，总结通知仍根据最终失败类型说明这是上游传输问题。首次与重试的 503 状态都保留时，沿用既定的有界摘要组合形式。
+
+   测试 fixture 与断言存在待决冲突：本测试唯一的模型 mock 返回 `{"error":{"message":"summary unreachable"}}` 的 503；而断言要求最终 failed 正文包含 `router queue wait limit reached`。该测试基线 `22f2ab0a` 的上游 mock 文案就是 `router queue wait limit reached`，新增带标记总结回退用例也使用相同队列错误；复核时其他重试 fixture 也使用队列错误。`upstream_error_message` 只从实际 HTTP body 提取消息，所以在本 fixture 下实现重建不出未由上游返回的关键句。测试还同时断言第三次总结请求包含固定提示 `upstream transport failure`，该固定提示在 `WebSearchFollowupNotice::UpstreamFailed::reminder_text()` 中，不是 failed 响应的错误正文来源。
+
+   本轮没有修改 mock 或断言，也没有为过测试把固定提示文本拼进用户失败的搜索错误。此处需要项目主裁决：若意图是让最终 failed 延续上游真实错误，回复到 `summary unreachable` 与之不匹配；若意图是复现路由队列事故，应将本测试 mock 文案恢复为 `router queue wait limit reached`，但不属于实现修复可自行改变的测试口径。因此本条本地定向测试仍会因 fixture 与断言不一致失败，直到裁决落地。
+
+4. `web_search_retry_incomplete_stream_fails_without_summary` 报 `web search stream failed: Some("二段响应缺少完成事件")`。
+
+   根因：与第 1 条相同。重试取得 HTTP 200 后，二段流缺少 `[DONE]`，但 `resume_after_web_search` 没有清掉首轮 `state.completed`，`converter.saw_done()` 读取到的是首轮完成状态，未走二段不完整失败的出口。
+
+   改法：第 1 条的 `resume_after_web_search` 状态重置同时覆盖此路径。现在重试二段必须自身收到 `[DONE]` 才通过，否则保留已收到正文，发送 `stream_incomplete` 的 `response.failed`，且不再请求总结。
+
+#### 静态检查与本地遗留
+
+- `git diff --check`：通过。
+- `launcher.rs`、`protocol_proxy.rs` 中冲突标记扫描：无残留。
+- 两份改动 Rust 文件通过 `rustfmt --edition 2024 --emit stdout` 静态解析；未修改完整文件格式。
+- 核对 4 个定向测试及既有相关测试名称和断言未弱化、未删除、未改名。
+- 按工作站分工未运行 `cargo test`、cargo 构建或启动本地应用；结论不以未实际执行的测试结果为通过。
+
+#### 待决问题
+
+`web_search_followup_and_summary_failure_returns_failed_search_results` 的模型 503 mock 文案（`summary unreachable`）与对 `router queue wait limit reached` 的断言矛盾。建议项目主裁决是修正 fixture 还是调整这项错误正文口径；本轮没有自行改测试或实现文案来消除这种矛盾。除该 fixture/断言冲突外，其余 3 条失败均已有对应修复，四条的本地定向复验仍待项目主执行。
+
 ## PR 材料
 
 上游 PR 标题与正文草案：`pr-body-websearch-hardening-20261206.md`，路径已在上述文档提交和后续文档修订提交中。
