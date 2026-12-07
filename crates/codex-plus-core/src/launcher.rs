@@ -7442,6 +7442,7 @@ async fn forward_web_search_protocol_proxy_stream(
             }
         };
 
+        converter.resume_after_web_search(&current_parsed.id);
         if followup.is_stream {
             let response = followup.take_response()?;
             if let Some(reason) =
@@ -7490,7 +7491,6 @@ async fn forward_web_search_protocol_proxy_stream(
                 ));
             }
         } else {
-            converter.resume_after_web_search(&current_parsed.id);
             let mut response = followup.take_response()?;
             let body = crate::protocol_proxy::read_limited_upstream_body(
                 &mut response,
