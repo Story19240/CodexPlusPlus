@@ -328,24 +328,24 @@ node scripts/relaunch-local.mjs
 
 #### 待决问题
 
-**已裁决（修复轮四）**：项目主裁决恢复本测试的基线 mock 文案；实际基线与报告所述口径不一致的差异见「修复轮四（测试口径裁决）」，该待决问题仍未实际结案。
+**已裁决（修复轮四）**：项目主裁决恢复本测试的基线 mock 文案；已按队列 fixture 首次引入的 `0742c1c1` 恢复，详见「修复轮四（测试口径裁决）」，该待决问题就此结案。此处记录的是项目主对 `22f2ab0a` 的引用与提交内容不一致这一事实，不另立待决问题。
 
 `web_search_followup_and_summary_failure_returns_failed_search_results` 的模型 503 mock 文案（`summary unreachable`）与对 `router queue wait limit reached` 的断言矛盾。建议项目主裁决是修正 fixture 还是调整这项错误正文口径；本轮没有自行改测试或实现文案来消除这种矛盾。除该 fixture/断言冲突外，其余 3 条失败均已有对应修复，四条的本地定向复验仍待项目主执行。
 
 ## 修复轮四（测试口径裁决）
 
-项目主裁决：恢复 `web_search_followup_and_summary_failure_returns_failed_search_results` 的上游 mock 文案为基线口径；断言与实现均不修改。实施时以任务单背景所述、被预期用于恢复的队列文案 `router queue wait limit reached` 作为目标，并在下方记录其与任务指定 `22f2ab0a` 实际内容的冲突。
+项目主裁决：恢复 `web_search_followup_and_summary_failure_returns_failed_search_results` 的上游 mock 文案为基线口径，即队列错误 `router queue wait limit reached`；断言与实现均不修改。修订轮三将 fixture 改成 `summary unreachable` 时遗漏了断言中的队列文案要求，本轮恢复队列口径。
 
 ### 实际出处与复核
 
-- 任务指定的基线提交 `22f2ab0a` 的 `crates/codex-plus-core/src/launcher.rs:13118-13119` 实际为 `ResponseTemplate::new(503).set_body_json(serde_json::json!({ "error": { "message": "summary unreachable" } }))`，即 HTTP 503、`error.message` 单字段 JSON，文案是 `summary unreachable`，不是任务单背景所述队列文案。
-- 队列 mock `ResponseTemplate::new(503).set_body_json(serde_json::json!({ "error": { "message": "router queue wait limit reached" } }))` 的引入点是更早的 `0742c1c1`（`crates/codex-plus-core/src/launcher.rs:12726-12727`）；任务所述“基线中该测试 mock 本就是队列错误”与 `22f2ab0a` 的实际内容不符。
-- 现行 `launcher.rs:13116-13117` 已改为 HTTP 503、`error.message` 单字段 JSON，文案 `router queue wait limit reached`，与上述更早的队列版本逐字一致，但与任务指定基线 `22f2ab0a` 的 `summary unreachable` 不一致。不能同时满足“恢复 `22f2ab0a` 原文”和“恢复任务单所述队列文案”。
+- 队列 fixture 首次引入于 `0742c1c1`（`fix(web-search): fail when summary is unavailable`）的 `crates/codex-plus-core/src/launcher.rs:12726-12727`：`ResponseTemplate::new(503).set_body_json(serde_json::json!({ "error": { "message": "router queue wait limit reached" } }))`，即 HTTP 503、`error.message` 单字段 JSON，文案是 `router queue wait limit reached`。
+- `22f2ab0a` 的同一测试在 `launcher.rs:13118-13119` 已经是 `summary unreachable`。该提交带来了 `summary unreachable` 与 `router queue wait limit reached` 断言的矛盾，后续 `e8453458` 保留了这个错误互相矛盾的状态；逐字恢复本轮的目标 body 应追溯到 `0742c1c1`，而不是沿用 `22f2ab0a` 中已被改坏的 mock。
+- 现行 `launcher.rs:13116-13117` 已改为 HTTP 503、`error.message` 单字段 JSON，文案 `router queue wait limit reached`，与 `0742c1c1` 的 fixture body 逐字一致。
 - 本次测试提交仅改动该 fixture 的错误文案；断言和实现均无改动，测试提交的静态 diff 为 `1 file changed, 1 insertion(+), 1 deletion(-)`。
 
 ### 待决问题
 
-任务单指定基线与背景事实冲突：若按“以 `22f2ab0a` 逐字恢复”的字面要求，应恢复为 `summary unreachable`；若按项目主裁决所描述的“基线队列文案”，则应为当前修改的 `router queue wait limit reached`。`22f2ab0a` 的断言要求最终响应包含队列文案，恢复 `summary unreachable` 后仍会存在 fixture 与断言不一致的静态疑点，需项目主明确最终基线口径后才能将修复轮三待决问题结案。本轮未改断言或实现。
+已结案。项目主裁决队列基线；fixture body 已按 `0742c1c1` 的 HTTP 503 与 JSON 结构恢复。`22f2ab0a` 里的 mock 改动是与断言不一致的错误版本，不能再作为逐字恢复的 fixture 来源。本轮没有发现需要修改断言或实现的疑点；断言和实现均未改动。
 
 ### 静态检查与本地遗留
 
