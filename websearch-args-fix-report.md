@@ -59,3 +59,46 @@
 - 已静态核对上述首段、流式 followup、非流式 followup、总结、重试及失败路径。
 - `cargo fmt -p codex-plus-core -- --check` 检出 examples/tests 等位置的仓库既有格式差异；本次未自动格式化，也未改动这些无关文件。
 - 按工单明确要求，本机不构建、不运行测试；7 条 `launcher::proxy_stream_tests` 及全量验证留待项目主本地电脑执行。
+
+## 第二轮
+
+### 结论与处理边界
+
+逐项对照 `45fb5389`、调用方返回值的用途、重试日志产生位置和搜索执行次数后，剩余三条失败不能归因于 followup 复位过宽：一条是流结果标志的测试预期与既有失败记账语义冲突，另外两条与 `resume_after_web_search` 没有因果路径，且断言分别和同测试的零延迟设置、原加固需求的两轮搜索语义冲突。
+
+依据本单红线「若认为某条测试本身写错，停下、在报告里写明理由，不要动手改」，本轮没有修改测试、fixture 或断言，也没有为了让矛盾断言通过而改坏生产行为。第一轮的工具状态复位原样保留，因此已经修好的参数防累积行为没有回退。
+
+### 三个失败与复位的实际关系
+
+1. `web_search_retry_incomplete_stream_fails_without_summary`
+   - `45fb5389` 让流式 followup 也执行 `saw_done = false`，所以缺 `[DONE]` 的二段响应现在会被正确识别；`crates/codex-plus-core/src/launcher.rs:7471` 写出 `response.failed` / `stream_incomplete`，测试后半部分要求的正是这两个结果。
+   - 当前 panic 发生在 `crates/codex-plus-core/src/launcher.rs:13890` 的 `failure.is_none()`，但同一测试又要求 `response.failed`。外层在 `crates/codex-plus-core/src/launcher.rs:3505` 用 `failure` 调用 `request_log.record_stream`，并在 `crates/codex-plus-core/src/launcher.rs:3506` 记录流失败诊断；把这里改成 `None` 会把真实失败记成成功，不是复位修复。
+   - 因此 `saw_done` 复位是必要且正确的。矛盾在测试同时要求「不完整流失败」和「失败结果为 None」，不能通过保留第一轮 `saw_done = true` 来规避；那反而会漏发测试要求的 `response.failed`。
+
+2. `web_search_summary_fallback_marks_completed_answer`
+   - 失败值 `0` 来自 `crates/codex-plus-core/src/launcher.rs:12239` 的 `delaySeconds == 5` 断言，不是总结正文、usage 或搜索结果长度。
+   - 该测试在 `crates/codex-plus-core/src/launcher.rs:13548` 创建 `WebSearchTestRetryDelayGuard::disable()`，把重试延迟显式设为 `Duration::ZERO`。`crates/codex-plus-core/src/launcher.rs:6269` 的 `web_search_transient_retry_delay` 因而返回 0，`crates/codex-plus-core/src/launcher.rs:6449` 如实记录 `delaySeconds: 0`。
+   - 重试决策和日志都在 `crates/codex-plus-core/src/launcher.rs:7353` 的 followup 发送过程中产生；成功返回后才在 `crates/codex-plus-core/src/launcher.rs:7445` 复位。总结回退更是在 followup 重试仍失败的分支内先于共同复位返回，随后走 `crates/codex-plus-core/src/launcher.rs:6900` 的独立总结复位。共同入口的复位不可能把此前日志里的 5 改成 0。
+   - 测试自身同时要求「测试延迟为 0」和「诊断记录实际延迟为 5」，两者不可同时成立。生产代码不应为了让断言通过而伪造诊断数值。
+
+3. `web_search_transient_followup_retry_can_continue_searching`
+   - fixture 的初始响应包含 `call_first`、查询 `Codex`；503 重试成功后的响应包含 `call_second`、查询 `Rust`。两者是不同 id、不同查询，正常编排必须各执行一次搜索，随后第三次模型请求返回 `both searches`。
+   - 这正是原加固单任务一要求的「重试成功且模型继续搜索就照常进入下一轮」。同文件既有的顺序多轮测试 `web_search_live_stream_executes_sequential_rounds` 也在 `crates/codex-plus-core/src/launcher.rs:13018` 断言两个搜索请求。
+   - `search_round` 是 launcher 的局部变量，瞬时重试不增加它；重试记账在复位前完成。第二轮搜索来自新的 `current_search_calls`，不是重复进入 followup。第一轮 `Codex` 加第二轮 `Rust` 合计两次，所以 `crates/codex-plus-core/src/launcher.rs:13406` 的 `1` 与该测试自己的 fixture、最终文案和原需求冲突。若让生产代码只搜索一次，就会丢掉重试后模型明确请求的 `Rust` 搜索。
+
+### 复位字段逐项核对
+
+- `tools`：必须在消费新响应前清空；`parsed_chat_response` 和后续 `web_search_calls_with_client_tools` 依赖它只含本轮调用。这是第一轮参数防累积修复的核心，继续保留。
+- `text`、`reasoning`、`inline_think`：每轮需要新的进行中 item 状态。前轮内容已由 `pause_for_web_search` 收敛进 `output_items`，清瞬态状态不会删除已产出内容；若保留 `done/added` 状态，后续 delta 会追加到已经 done 的 item。
+- `completed`、`saw_done`：每轮必须重新观察终态。前者允许最终 `finish` 生成唯一完成事件，后者用于独立判断当前 followup 是否收到 `[DONE]`；沿用第一轮的 `saw_done` 会掩盖不完整二段流。
+- `finish_reason`：必须等待本轮重新设置，否则本轮缺 finish 时会误用前轮的 `tool_calls` / `stop`，绕过 `missing_finish_reason` 检查。
+- `final_response_id`、`response_id`：只续接响应 id 和本轮 item id，不持有重试次数或搜索结果；保留既有 id 连续性语义。
+- `usage_baseline`、`latest_usage`：前者从保留的 `turn_usage` 建立跨轮累计基线，后者等待本轮 usage；`upstream_usage`、`turn_usage` 和最终请求记账所需的数据没有被清掉。
+- `output_items`、`next_output_index`：均未复位，前轮工具项、正文、reasoning 和 output index 序列继续保留；搜索摘要另由 launcher 的 `accumulated_search_outputs` 持有，不在 converter 复位范围内。
+- SSE `buffer`、`utf8_remainder`：不同上游响应的边界必须清理，防止前轮未完整 SSE 块或 UTF-8 字节拼进新响应。`failed` 只清转换器瞬态失败标志，`defer_completion` 继续保证由 launcher 决定最终完成时机。
+
+### 复位时机与静态验证
+
+共同复位仍位于 followup 请求及瞬时重试已经成功、消费本轮任何字节之前；永久失败、重试仍失败和总结回退都在此前分流。重试请求体、重试次数、`search_round` 与已累积搜索结果均不经过该复位，因此没有证据支持把复位提前到重试之前，或把完整复位退回成仅清 tools。
+
+本轮按订单只做静态检查，不构建、不运行测试。生产代码与测试均保持 `45fb5389` 原样；待项目主明确处理上述三处测试契约矛盾后，再在本地电脑重跑定向测试和 web_search 全组。
